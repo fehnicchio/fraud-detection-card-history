@@ -33,3 +33,4 @@ lightning_logs/
 
 # Testes
 .pytest_cache/
+venv*/

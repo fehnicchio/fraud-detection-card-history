@@ -40,31 +40,83 @@ transação atual + 48 anteriores do mesmo canal
 
 ## Resultados
 
-Comparação no conjunto de teste temporal (24 mil transações, cerca de 11,7% de fraude). As duas métricas abaixo não dependem do limiar escolhido.
+Comparação no conjunto de teste temporal (24.000 transações, 11,7% de fraude). Todos os modelos treinam só no treino e escolhem o limiar na validação. As duas métricas abaixo não dependem do limiar.
 
 | Modelo | ROC-AUC | PR-AUC |
 |---|---|---|
-| Sorteio aleatório (referência mínima) | 0.5006 | 0.1170 |
-| Regressão logística | 0.7132 | 0.3692 |
-| TFT, versão inicial | 0.8031 | 0.3445 |
-| XGBoost | 0.8929 | 0.6169 |
-| **TFT, versão final** | **0.9039** | **0.6552** |
+| Sorteio aleatório (referência mínima) | 0.5013 | 0.1171 |
+| Regressão logística (transação + canal) | 0.8169 | 0.3862 |
+| XGBoost, só a transação | 0.8841 | 0.6029 |
+| XGBoost, transação + canal | 0.8913 | 0.6090 |
+| XGBoost, transação + canal + resumo das 48 anteriores do canal | 0.9086 | 0.6638 |
+| **TFT** | **0.9041** | **0.6558** |
 
-O XGBoost usa apenas as características de cada transação, sem histórico, e chega perto do TFT. O ganho do TFT existe, mas é pequeno, e ainda não foi isolado para dizer quanto vem do histórico.
+Papel do histórico no TFT (mesmo checkpoint, teste):
 
-> **Atenção: números do protocolo anterior.** As tabelas acima vêm da versão anterior do código. Nela, o XGBoost não recebia o canal, era treinado em treino+validação e tinha o limiar escolhido no teste. Além disso, o z-score do valor usava treino+val+teste, e a avaliação do TFT deixava de fora as primeiras 24 transações de cada canal e contava a última 25 vezes. A versão atual corrige tudo isso, e os números precisam ser refeitos com `baselines.py`, `tft_model_v3.py` e `ablation_history.py` (veja [Como usar](#como-usar)).
+| Histórico | ROC-AUC | PR-AUC |
+|---|---|---|
+| Verdadeiro | 0.9041 | 0.6558 |
+| Embaralhado (média de 3) | 0.8613 | 0.5199 |
 
-Desempenho do TFT final com o limiar 0.6615, no teste:
+Desempenho do TFT com o limiar 0.6615 (escolhido na validação), no teste:
 
 | | Valor |
 |---|---|
-| Fraudes detectadas | 1.916 de 2.799 (recall de 68,5%) |
-| Fraudes perdidas | 883 |
-| Alertas que eram fraude (precisão) | 42,8% |
-| Alarmes falsos | 2.560, entre cerca de 21 mil transações normais |
-| F1 | 0.5267 |
+| Fraudes detectadas | 1.919 de 2.804 (recall de 68,4%) |
+| Fraudes perdidas | 885 |
+| Alertas que eram fraude (precisão) | 43,0% |
+| Alarmes falsos | 2.545, entre 21.196 transações normais |
+| F1 | 0.5281 |
 
-A versão inicial do TFT não via o valor da transação que estava julgando, só o das anteriores. Corrigir isso elevou a PR-AUC de 0.34 para 0.66.
+PR-AUC do TFT por fonte (teste):
+
+| Fonte | Transações | Fraude | PR-AUC |
+|---|---|---|---|
+| creditcard_kaggle | 6.072 | 0,6% | 0.0148 |
+| fraud_train_test_test | 8.928 | 14,1% | 0.9263 |
+| ieee_cis | 7.500 | 20,0% | 0.2853 |
+| pix_fraud_br | 1.500 | 0,9% | 0.3644 |
+
+## Resultados
+
+Comparação no conjunto de teste temporal (24.000 transações, 11,7% de fraude). Todos os modelos treinam só no treino e escolhem o limiar na validação. As duas métricas abaixo não dependem do limiar.
+
+| Modelo | ROC-AUC | PR-AUC |
+|---|---|---|
+| Sorteio aleatório (referência mínima) | 0.5013 | 0.1171 |
+| Regressão logística (transação + canal) | 0.8169 | 0.3862 |
+| XGBoost, só a transação | 0.8841 | 0.6029 |
+| XGBoost, transação + canal | 0.8913 | 0.6090 |
+| XGBoost, transação + canal + resumo das 48 anteriores do canal | 0.9086 | 0.6638 |
+| **TFT** | **0.9041** | **0.6558** |
+
+Papel do histórico no TFT (mesmo checkpoint, teste):
+
+| Histórico | ROC-AUC | PR-AUC |
+|---|---|---|
+| Verdadeiro | 0.9041 | 0.6558 |
+| Embaralhado (média de 3) | 0.8613 | 0.5199 |
+
+Desempenho do TFT com o limiar 0.6615 (escolhido na validação), no teste:
+
+| | Valor |
+|---|---|
+| Fraudes detectadas | 1.919 de 2.804 (recall de 68,4%) |
+| Fraudes perdidas | 885 |
+| Alertas que eram fraude (precisão) | 43,0% |
+| Alarmes falsos | 2.545, entre 21.196 transações normais |
+| F1 | 0.5281 |
+
+PR-AUC do TFT por fonte (teste):
+
+| Fonte | Transações | Fraude | PR-AUC |
+|---|---|---|---|
+| creditcard_kaggle | 6.072 | 0,6% | 0.0148 |
+| fraud_train_test_test | 8.928 | 14,1% | 0.9263 |
+| ieee_cis | 7.500 | 20,0% | 0.2853 |
+| pix_fraud_br | 1.500 | 0,9% | 0.3644 |
+
+Com o mesmo protocolo para todos os modelos, o XGBoost com um resumo das 48 transações anteriores do canal (PR-AUC 0.6638) fica no mesmo nível do TFT (0.6558). O ganho vem do histórico, não da arquitetura: o resumo da janela sobe a PR-AUC do XGBoost de 0.6090 para 0.6638, e embaralhar o histórico do TFT a derruba de 0.6558 para 0.5199. Mas esse é o histórico do canal, não o do cliente. Ele informa em que trecho da sequência a transação está e, no canal credit_card, de qual fonte vêm as vizinhas, o que não existiria num sistema real. A análise por fonte mostra que o desempenho é quase todo do Sparkov (PR-AUC 0.93). No Kaggle (0.01, com 0,56% de fraude), o modelo praticamente não separa as classes, e no IEEE-CIS (0.29, com 20% de fraude) fica pouco acima do acaso. 
 
 ## Dados
 
@@ -303,7 +355,6 @@ Os testes geram dados brutos sintéticos no formato das quatro fontes. Eles cobr
 - O histórico de 48 transações é do canal inteiro, não de um cliente. O modelo não conhece o comportamento individual de quem comprou.
 - O modelo só vê valor, hora e dia da semana. Fraudes com valor e horário comuns são difíceis de separar de compras normais.
 - Em duas fontes, a hora não é a do relógio: no Kaggle Credit Card e no IEEE-CIS, o tempo é contado a partir de uma referência desconhecida. No Kaggle, que cobre dois dias, `day_of_week` só vale 0 ou 1, e `is_weekend` é sempre 0.
-- O canal `credit_card` junta o Kaggle (2013) e o Sparkov (2019–2020). Pela divisão por tempo, todo o Kaggle cai no treino e a validação e o teste desse canal são só Sparkov. As métricas por fonte, no JSON do treino, mostram isso.
-- O score não é uma probabilidade calibrada.
+- O canal credit_card junta o Kaggle e o Sparkov. Pelos timestamps, os dois dias do Kaggle (1 a 3 de setembro de 2013) caem dentro do período do Sparkov, como um bloco de 50 mil transações. Como o split é feito por posição dentro do canal, a validação desse canal ficou só com transações do Kaggle, e o teste com uma mistura das duas fontes. O limiar e o early stopping foram escolhidos sem nenhuma transação do Sparkov, a fonte em que o modelo tem o melhor desempenho. O histórico do canal também reflete de qual fonte vêm as transações vizinhas.
 - Os resultados publicados vêm de uma única execução de treino; use `--seeds` para medir a variação.
-- A taxa de fraude varia entre treino (14,1%), validação (6,8%) e teste (11,7%), efeito de dividir os dados por tempo.
+- A taxa de fraude varia entre treino (14,1%), validação (6,8%) e teste (11,7%), principalmente porque a validação do canal credit_card ficou só com transações do Kaggle, que tem 0,6% de fraude.

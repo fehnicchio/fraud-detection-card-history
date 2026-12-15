@@ -1,0 +1,429 @@
+diff --git a/docs/V2.md b/docs/V2.md
+index bd3a8d6..293392b 100644
+--- a/docs/V2.md
++++ b/docs/V2.md
+@@ -11,7 +11,7 @@ A v1 mostrou que o histórico do **canal** funcionava sobretudo como detector de
+ | Amostragem | fraudes + normais sorteadas por fonte (taxa inflada) | base inteira, com a taxa real; só a GRU subamostra normais, e só no treino |
+ | Split | por posição dentro do canal | por data: treino até o quantil 70% do tempo, validação até 85% |
+ | Features | valor, hora, dia da semana | + categoria, extras da fonte e agregados do passado da entidade |
+-| Modelos | TFT (pytorch-forecasting) e XGBoost | XGBoost sem/com histórico, GRU de sequência e a combinação dos dois |
++| Modelos | TFT (pytorch-forecasting) e XGBoost | XGBoost sem histórico, com agregados e com conteúdo recente; GRU de sequência; combinação do melhor XGBoost com a GRU |
+ | Métricas | ROC-AUC, PR-AUC, F1 | + intervalo de 95% da PR-AUC, recall com 1% de falsos positivos, fração do valor fraudado detectada |
+ 
+ ### Entidade de cada fonte
+@@ -23,7 +23,7 @@ A v1 mostrou que o histórico do **canal** funcionava sobretudo como detector de
+ 
+ Todas usam **só transações anteriores** da mesma entidade e **nenhum rótulo** do passado. O teste `tests/test_v2.py::test_features_nao_olham_o_futuro` garante isso: cortar o futuro não muda nenhuma feature das transações que sobram.
+ 
+-- **Da transação:** valor (log), hora e dia da semana (seno/cosseno), categoria (Sparkov: `category`; IEEE: `ProductCD`). Sparkov: distância até o comerciante, idade e população da cidade. IEEE: `dist1`, `C1`, `C2`, `C13`, `C14`, `card4`, `card6` e domínio de e-mail.
++- **Da transação:** valor (log), hora e dia da semana (seno/cosseno), categoria (Sparkov: `category`; IEEE: `ProductCD`). Sparkov: distância até o comerciante, idade e população da cidade. IEEE: `card2`–`card6`, `addr2`, `dist1`–`dist2`, os dois domínios de e-mail, `C1`–`C14`, `D1`–`D15` (e `D1`, `D2`, `D3`, `D4`, `D10`, `D11`, `D15` normalizados pelo dia), `M1`–`M9` e, se existir `train_identity.csv` na mesma pasta, `DeviceType`, `DeviceInfo` e `id_01`–`id_38`. `V1`–`V339` entram com `--ieee-v`. Colunas que não existirem no arquivo são ignoradas. No código, numéricas da fonte têm prefixo `x_` e categóricas `k_`.
+ - **Do histórico** (só o `xgb_hist` usa estas):
+   - número de transações anteriores;
+   - tempo desde a anterior;
+@@ -31,6 +31,7 @@ Todas usam **só transações anteriores** da mesma entidade e **nenhum rótulo*
+   - valor comparado à média, ao desvio e ao máximo anteriores;
+   - categoria nova e frequência da categoria no histórico;
+   - comerciante novo (Sparkov).
++- **Do conteúdo recente** (só o `xgb_recent` usa estas): valor das 3 transações anteriores, hora da anterior, mesma categoria da anterior, valor somado na última hora e nas últimas 24 h, transações noturnas e da mesma categoria nas últimas 24 h. A diferença para os agregados é que estas dizem **o que** foram as últimas transações, não só quantas foram. É o que a GRU vê.
+ 
+ ### Por que GRU e não o TFT na v2
+ 
+@@ -44,7 +45,7 @@ A partir da raiz do projeto, com os CSVs brutos nas mesmas pastas da v1:
+ python src/v2/data_v2.py --source sparkov
+ python src/v2/run_v2.py --source sparkov
+ 
+-python src/v2/data_v2.py --source ieee
++python src/v2/data_v2.py --source ieee            # --ieee-v inclui V1–V339
+ python src/v2/run_v2.py --source ieee
+ ```
+ 
+@@ -72,8 +73,8 @@ Medido com dados sintéticos do mesmo tamanho (Sparkov: 1,85 milhão de transaç
+ 
+ | Etapa | Sparkov | IEEE-CIS |
+ |---|---|---|
+-| `data_v2.py` | ~10 s, mais a leitura do CSV real | ~4 s, mais a leitura do CSV real, que tem 394 colunas |
+-| XGBoost (os dois) | segundos a poucos minutos, conforme as árvores | idem |
++| `data_v2.py` | ~15 s, mais a leitura do CSV real | ~12 s com ~95 colunas e a identidade, mais a leitura do CSV real; com `--ieee-v`, bem mais (V1–V339) |
++| XGBoost (os três) | 1 a 3 min cada nos dados reais (medido no seu notebook, v2.0) | idem, mais com `--ieee-v` |
+ | GRU, por época (`--neg-frac 0.1`, `--hidden 32`) | ~5 s | ~2 s |
+ 
+ No i7-6500U, conte de 2 a 3 vezes isso. Com os padrões (`--neg-frac 0.25`, até 20 épocas), a GRU leva de alguns minutos a uns 20 minutos por fonte.
+@@ -83,7 +84,8 @@ No i7-6500U, conte de 2 a 3 vezes isso. Com os padrões (`--neg-frac 0.25`, até
+ O `run_v2.py` imprime uma linha por modelo e a ablação:
+ 
+ - **`xgb_hist` contra `xgb_tx`:** quanto o histórico da entidade acrescenta.
+-- **`gru` contra `xgb_hist`:** se aprender a sequência supera agregar o histórico à mão.
++- **`xgb_recent` contra `xgb_hist`:** quanto vem de olhar o conteúdo das últimas transações.
++- **`gru` contra `xgb_recent`:** se aprender a sequência ainda supera as features feitas à mão.
+ - **`ensemble` contra o melhor isolado:** se os dois enxergam coisas diferentes.
+ - **Ablação da GRU** (histórico verdadeiro contra embaralhado): quanto a GRU depende do histórico.
+ - **Intervalos de 95% que se sobrepõem** indicam que a diferença entre os modelos não é confiável.
+diff --git a/src/v2/data_v2.py b/src/v2/data_v2.py
+index b4f779a..2e80c95 100644
+--- a/src/v2/data_v2.py
++++ b/src/v2/data_v2.py
+@@ -3,7 +3,7 @@ data_v2.py — Dados da v2: histórico por CARTÃO/CLIENTE, não por canal.
+ 
+ Cada fonte é um experimento separado (não há mais mistura de fontes num mesmo canal):
+   sparkov  fraudTrain.csv + fraudTest.csv  | entidade = cc_num
+-  ieee     train_transaction.csv           | entidade = uid montado com card1 + addr1 + dia de
++  ieee     train_transaction.csv (+ identity) | entidade = uid montado com card1 + addr1 + dia de
+                                             início do cartão (TransactionDT/86400 − D1), técnica
+                                             conhecida da competição do IEEE-CIS
+ 
+@@ -60,37 +60,74 @@ def load_sparkov(raw: Path = RAW) -> pd.DataFrame:
+         "is_fraud": df["is_fraud"].astype(int),
+         "cat": df["category"].astype(str),
+         "merchant": df["merchant"].astype(str),
+-        # extras do Sparkov
+-        "dist_km": _haversine_km(df["lat"], df["long"], df["merch_lat"], df["merch_long"]),
+-        "age": (t - pd.to_datetime(df["dob"])).dt.days / 365.25,
+-        "city_pop_log": np.log1p(df["city_pop"].astype(float)),
++        # extras do Sparkov (prefixo x_: numérica da transação; k_: categórica)
++        "x_dist_km_log": np.log1p(_haversine_km(df["lat"], df["long"], df["merch_lat"], df["merch_long"])),
++        "x_age": (t - pd.to_datetime(df["dob"])).dt.days / 365.25,
++        "x_city_pop_log": np.log1p(df["city_pop"].astype(float)),
+     })
+     return out
+ 
+ 
+-def load_ieee(raw: Path = RAW) -> pd.DataFrame:
+-    cols = ["TransactionDT", "TransactionAmt", "ProductCD", "card1", "card4", "card6",
+-            "addr1", "dist1", "P_emaildomain", "C1", "C2", "C13", "C14", "D1", "isFraud"]
+-    df = pd.read_csv(raw / "ieee-cis" / "train_transaction.csv", usecols=cols)
+-    day = df["TransactionDT"] // 86_400
++IEEE_D_NORMALIZE = ["D1", "D2", "D3", "D4", "D10", "D11", "D15"]
++
++
++def load_ieee(raw: Path = RAW, with_v: bool = False) -> pd.DataFrame:
++    """
++    train_transaction.csv (+ train_identity.csv, se existir na mesma pasta).
++    Colunas usadas: card1–6, addr1–2, dist1–2, e-mails, C1–C14, D1–D15 (e versões
++    normalizadas pelo dia), M1–M9, DeviceType/DeviceInfo e id_01–id_38. V1–V339 só com with_v.
++    Colunas ausentes no arquivo são ignoradas. Ausentes por linha ficam NaN (o XGBoost lida).
++    """
++    folder = raw / "ieee-cis"
++    header = pd.read_csv(folder / "train_transaction.csv", nrows=0).columns
++    wanted = (["TransactionID", "TransactionDT", "TransactionAmt", "ProductCD", "isFraud"]
++              + [f"card{i}" for i in range(1, 7)] + ["addr1", "addr2", "dist1", "dist2",
++              "P_emaildomain", "R_emaildomain"]
++              + [f"C{i}" for i in range(1, 15)] + [f"D{i}" for i in range(1, 16)]
++              + [f"M{i}" for i in range(1, 10)]
++              + ([f"V{i}" for i in range(1, 340)] if with_v else []))
++    df = pd.read_csv(folder / "train_transaction.csv", usecols=[c for c in wanted if c in header])
++    # float32 economiza memória; tempo, valor e IDs ficam em precisão cheia
++    keep = {"TransactionID", "TransactionDT", "TransactionAmt", "isFraud", "card1", "addr1"}
++    num_cols = [c for c in df.select_dtypes("number").columns if c not in keep]
++    df[num_cols] = df[num_cols].astype(np.float32)
++
++    ident_path = folder / "train_identity.csv"
++    if ident_path.exists():
++        ident = pd.read_csv(ident_path)
++        df = df.merge(ident, on="TransactionID", how="left")
++        logger.info(f"  train_identity.csv: {ident.shape[1] - 1} colunas, "
++                    f"{df['DeviceType'].notna().mean()*100:.0f}% das transações com identidade")
++
++    day = (df["TransactionDT"] // 86_400).astype(int)
+     start_day = (day - df["D1"].fillna(-1)).astype(int)
+-    uid = (df["card1"].astype(str) + "_" + df["addr1"].fillna(-1).astype(int).astype(str)
+-           + "_" + start_day.astype(str))
++    uid = (df["card1"].astype("Int64").astype(str) + "_"
++           + df["addr1"].fillna(-1).astype(int).astype(str) + "_" + start_day.astype(str))
++
+     out = pd.DataFrame({
+         "entity": uid,
+         "time": IEEE_REF + pd.to_timedelta(df["TransactionDT"], unit="s"),
+         "amount": df["TransactionAmt"].astype(float),
+         "is_fraud": df["isFraud"].astype(int),
+         "cat": df["ProductCD"].astype(str),
+-        # extras do IEEE-CIS (C* e dist1 vêm prontos na base, um valor por transação)
+-        "card4": df["card4"].fillna("na").astype(str),
+-        "card6": df["card6"].fillna("na").astype(str),
+-        "email": df["P_emaildomain"].fillna("na").astype(str),
+-        "dist1_log": np.log1p(df["dist1"].fillna(-1).clip(lower=0)),
+-        "dist1_missing": df["dist1"].isna().astype(float),
+-        **{f"{c}_log": np.log1p(df[c].fillna(0).clip(lower=0)) for c in ("C1", "C2", "C13", "C14")},
+     })
+-    return out
++    extras = {}
++    for c in df.columns:
++        if c in ("TransactionID", "TransactionDT", "TransactionAmt", "ProductCD", "isFraud", "card1"):
++            continue
++        col = df[c]
++        if pd.api.types.is_numeric_dtype(col):
++            if c.startswith("C") or c in ("dist1", "dist2"):
++                extras[f"x_{c}_log"] = np.log1p(col.clip(lower=0))
++            else:
++                extras[f"x_{c}"] = col
++        else:
++            extras[f"k_{c}"] = col.fillna("na").astype(str)
++    # Dx normalizado: "dia de referência" da conta (constante por cliente, varia entre clientes)
++    for c in IEEE_D_NORMALIZE:
++        if c in df:
++            extras[f"x_{c}_norm"] = day - df[c]
++    return pd.concat([out, pd.DataFrame(extras, index=df.index)], axis=1)
+ 
+ 
+ def _haversine_km(lat1, lon1, lat2, lon2):
+@@ -102,13 +139,6 @@ def _haversine_km(lat1, lon1, lat2, lon2):
+ 
+ LOADERS = {"sparkov": load_sparkov, "ieee": load_ieee}
+ 
+-# Features por transação (sem histórico) específicas de cada fonte
+-SOURCE_TX_NUM = {
+-    "sparkov": ["dist_km_log", "age", "city_pop_log"],
+-    "ieee": ["dist1_log", "dist1_missing", "C1_log", "C2_log", "C13_log", "C14_log"],
+-}
+-SOURCE_TX_CODES = {"sparkov": [], "ieee": ["card4", "card6", "email"]}
+-
+ 
+ # ─────────────────────────────────────────────
+ # Features
+@@ -123,8 +153,6 @@ def add_tx_features(df: pd.DataFrame) -> pd.DataFrame:
+     df["hour_cos"] = np.cos(2 * np.pi * hour / 24)
+     df["dow_sin"] = np.sin(2 * np.pi * dow / 7)
+     df["dow_cos"] = np.cos(2 * np.pi * dow / 7)
+-    if "dist_km" in df:
+-        df["dist_km_log"] = np.log1p(df["dist_km"])
+     return df
+ 
+ 
+@@ -173,6 +201,40 @@ def add_history_features(df: pd.DataFrame) -> pd.DataFrame:
+     prev_max[first] = np.nan
+     df["amt_vs_past_max"] = np.nan_to_num(a - prev_max, nan=0.0)   # >0: maior valor já visto
+ 
++    # ── conteúdo recente: o que foram as últimas transações (não só quantas) ──
++    def lag(values, k, fill):
++        idx = np.arange(len(df)) - k
++        ok = idx >= group_start
++        return np.where(ok, values[np.clip(idx, 0, None)], fill)
++
++    for k in (1, 2, 3):
++        df[f"prev_amt_{k}"] = lag(a, k, -1.0)
++    df["prev_hour_sin_1"] = lag(df["hour_sin"].to_numpy(), 1, 0.0)
++    df["prev_hour_cos_1"] = lag(df["hour_cos"].to_numpy(), 1, 0.0)
++    cat_codes = pd.factorize(df["cat"])[0]
++    df["same_cat_as_prev"] = (lag(cat_codes, 1, -1) == cat_codes).astype(float)
++
++    # somas em janelas de tempo com somas acumuladas (a janela nunca sai da entidade)
++    hour = df["time"].dt.hour.to_numpy()
++    night = ((hour >= 22) | (hour <= 3)).astype(float)
++    amount = df["amount"].to_numpy(dtype=float)
++    cs_amt, cs_night = np.r_[0, np.cumsum(amount)], np.r_[0, np.cumsum(night)]
++    for name in ("1h", "24h"):
++        left = np.searchsorted(key, key - SECONDS[name], side="left")
++        df[f"amt_sum_{name}_log"] = np.log1p(cs_amt[pos] - cs_amt[left])
++    left24 = np.searchsorted(key, key - SECONDS["24h"], side="left")
++    df["night_cnt_24h"] = cs_night[pos] - cs_night[left24]
++
++    # mesma categoria nas últimas 24h (chave entidade+categoria+tempo)
++    ec = pd.factorize(pd.Series(codes).astype(str) + "|" + df["cat"].astype(str).to_numpy())[0]
++    key_c = ec.astype(np.int64) * span + (t - t.min())
++    order = np.argsort(key_c, kind="stable")
++    ks = key_c[order]
++    cnt = np.arange(len(ks)) - np.searchsorted(ks, ks - SECONDS["24h"], side="left")
++    same = np.empty(len(df), dtype=np.int64)
++    same[order] = cnt
++    df["same_cat_cnt_24h"] = same
++
+     # categoria: fração das anteriores na mesma categoria; categoria nova para a entidade
+     same_cat = df.groupby(["entity", "cat"], sort=False).cumcount().to_numpy()
+     df["cat_new"] = (same_cat == 0).astype(float)
+@@ -197,17 +259,24 @@ def split_by_time(df: pd.DataFrame, train_q: float = 0.70, val_q: float = 0.85)
+ HIST_FEATURES = ["n_prev_log", "log_dt_prev", "cnt_1h", "cnt_24h", "cnt_7d",
+                  "amt_vs_past_z", "amt_vs_past_diff", "amt_vs_past_max",
+                  "cat_new", "cat_freq_past"]
++# o que foram as últimas transações (valor, hora, categoria, volume recente)
++RECENT_FEATURES = ["prev_amt_1", "prev_amt_2", "prev_amt_3", "prev_hour_sin_1", "prev_hour_cos_1",
++                   "same_cat_as_prev", "amt_sum_1h_log", "amt_sum_24h_log", "night_cnt_24h",
++                   "same_cat_cnt_24h"]
+ BASE_TX_NUM = ["amount_log", "hour_sin", "hour_cos", "dow_sin", "dow_cos"]
+ 
+ 
+-def feature_lists(source: str) -> dict:
+-    """Quais colunas cada modelo usa."""
+-    tx_num = BASE_TX_NUM + SOURCE_TX_NUM[source]
+-    hist = HIST_FEATURES + (["merchant_new"] if source == "sparkov" else [])
++def feature_lists(source: str, columns) -> dict:
++    """Quais colunas cada modelo usa (extras da fonte pelos prefixos x_ e k_)."""
++    x_cols = sorted(c for c in columns if c.startswith("x_"))
++    k_cols = sorted(c for c in columns if c.startswith("k_") and not c.endswith("_code"))
++    tx_num = BASE_TX_NUM + x_cols
++    hist = HIST_FEATURES + (["merchant_new"] if "merchant" in columns else [])
+     return {
+-        "tx_num": tx_num,                                   # por transação, numéricas
+-        "tx_codes": ["cat_code"] + [f"{c}_code" for c in SOURCE_TX_CODES[source]],
+-        "hist": hist,                                       # agregados do passado da entidade
++        "tx_num": tx_num,                                     # por transação, numéricas
++        "tx_codes": ["cat_code"] + [f"{c}_code" for c in k_cols],
++        "hist": hist,                                         # agregados do passado da entidade
++        "recent": RECENT_FEATURES,                            # conteúdo das últimas transações
+         # passo da sequência para a GRU: a transação + o intervalo até a anterior
+         "seq_num": tx_num + ["log_dt_prev"],
+         "seq_cat": "cat_code",
+@@ -215,9 +284,9 @@ def feature_lists(source: str) -> dict:
+ 
+ 
+ def build(source: str, raw: Path = RAW, out: Path = OUT, max_entities: int = None,
+-          seed: int = 42) -> pd.DataFrame:
++          seed: int = 42, ieee_v: bool = False) -> pd.DataFrame:
+     logger.info(f"Lendo {source}...")
+-    df = LOADERS[source](Path(raw))
++    df = load_ieee(Path(raw), with_v=ieee_v) if source == "ieee" else LOADERS[source](Path(raw))
+     if max_entities:
+         ents = df["entity"].drop_duplicates().sample(
+             n=min(max_entities, df["entity"].nunique()), random_state=seed)
+@@ -230,7 +299,7 @@ def build(source: str, raw: Path = RAW, out: Path = OUT, max_entities: int = Non
+ 
+     # códigos de categoria (o mapa é guardado para o serviço usar depois)
+     maps = {}
+-    for c in ["cat"] + SOURCE_TX_CODES[source]:
++    for c in ["cat"] + [c for c in df.columns if c.startswith("k_")]:
+         uniq = sorted(df[c].unique())
+         maps[c] = {v: i + 1 for i, v in enumerate(uniq)}      # 0 fica para "desconhecido"
+         df[f"{c}_code"] = df[c].map(maps[c]).astype(int)
+@@ -251,7 +320,7 @@ def build(source: str, raw: Path = RAW, out: Path = OUT, max_entities: int = Non
+     df.to_pickle(out / f"{source}.pkl")
+     meta = {"source": source, "entities": int(df["entity"].nunique()),
+             "cut_val": str(t1), "cut_test": str(t2), "splits": report,
+-            "features": feature_lists(source), "category_maps": maps,
++            "features": feature_lists(source, df.columns), "category_maps": maps,
+             "clock_is_real": source == "sparkov"}
+     (out / f"{source}_meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False),
+                                              encoding="utf-8")
+@@ -267,5 +336,7 @@ if __name__ == "__main__":
+                    help="usa só N cartões/clientes sorteados (teste rápido)")
+     p.add_argument("--raw", type=Path, default=RAW)
+     p.add_argument("--out", type=Path, default=OUT)
++    p.add_argument("--ieee-v", action="store_true",
++                   help="IEEE: inclui também V1–V339 (mais memória e árvores mais lentas)")
+     a = p.parse_args()
+-    build(a.source, a.raw, a.out, a.max_entities)
++    build(a.source, a.raw, a.out, a.max_entities, ieee_v=a.ieee_v)
+diff --git a/src/v2/run_v2.py b/src/v2/run_v2.py
+index 5191d00..2dd7736 100644
+--- a/src/v2/run_v2.py
++++ b/src/v2/run_v2.py
+@@ -5,8 +5,10 @@ Modelos:
+   xgb_tx      XGBoost só com a transação (valor, hora, categoria, extras da fonte), sem histórico
+   xgb_hist    XGBoost com a transação + agregados do passado da entidade
+               (contagens em 1h/24h/7d, valor vs média e máximo anteriores, categoria/comerciante novos…)
++  xgb_recent  xgb_hist + o CONTEÚDO das últimas transações (valores das 3 anteriores, hora da
++              anterior, mesma categoria, valor somado e transações noturnas nas últimas 24h…)
+   gru         GRU sobre as últimas L transações da entidade (aprende o histórico em vez de agregar)
+-  ensemble    média de xgb_hist e gru, cada um convertido em quantil da validação
++  ensemble    média do melhor XGBoost (pela validação) e da GRU, em quantis da validação
+ 
+ Protocolo: treino só no treino; early stopping e limiares escolhidos na validação; teste com a
+ taxa real de fraude (sem subamostragem). Métricas no teste:
+@@ -27,6 +29,7 @@ import json
+ import logging
+ import sys
+ import time
++import warnings
+ from pathlib import Path
+ 
+ _HERE = Path(__file__).resolve().parent
+@@ -169,7 +172,8 @@ def main(argv=None):
+ 
+     # XGBoost sem e com histórico
+     for name, cols in [("xgb_tx", F["tx_num"] + F["tx_codes"]),
+-                       ("xgb_hist", F["tx_num"] + F["tx_codes"] + F["hist"])]:
++                       ("xgb_hist", F["tx_num"] + F["tx_codes"] + F["hist"]),
++                       ("xgb_recent", F["tx_num"] + F["tx_codes"] + F["hist"] + F["recent"])]:
+         t0 = time.perf_counter()
+         X = df[cols].to_numpy(dtype=np.float32)
+         m = fit_xgb(X[rows["train"]], y[rows["train"]], X[rows["val"]], y[rows["val"]],
+@@ -186,9 +190,13 @@ def main(argv=None):
+         t0 = time.perf_counter()
+         seq_cols = F["seq_num"]
+         Xs = df[seq_cols].to_numpy(dtype=np.float32)
+-        mu = Xs[rows["train"]].mean(0)
+-        sd = Xs[rows["train"]].std(0) + 1e-6
+-        data = seq_model.SeqData(df["entity"].to_numpy(), (Xs - mu) / sd,
++        with warnings.catch_warnings():               # colunas 100% ausentes no treino
++            warnings.simplefilter("ignore", RuntimeWarning)
++            mu = np.nan_to_num(np.nanmean(Xs[rows["train"]], 0))
++            sd = np.nan_to_num(np.nanstd(Xs[rows["train"]], 0)) + 1e-6
++        Zs = np.nan_to_num((Xs - mu) / sd)            # ausente vira a média do treino
++        del Xs
++        data = seq_model.SeqData(df["entity"].to_numpy(), Zs,
+                                  df[F["seq_cat"]].to_numpy(), a.window)
+         n_cat = int(df[F["seq_cat"]].max())
+         model = seq_model.train(data, y, rows["train"], rows["val"], hidden=a.hidden,
+@@ -207,9 +215,12 @@ def main(argv=None):
+         torch.save({"state_dict": model.state_dict(), "mu": mu, "sd": sd, "cols": seq_cols,
+                     "window": a.window, "hidden": a.hidden, "n_cat": n_cat}, out_dir / "gru.pt")
+ 
++        xgbs = [m for m in val_scores if m.startswith("xgb")]
++        best_xgb = max(xgbs, key=lambda m: average_precision_score(y[rows["val"]], val_scores[m]))
++        logger.info(f"  ensemble: {best_xgb} + gru (melhor XGBoost na validação)")
+         for scores in (val_scores, test_scores):
+             scores["ensemble"] = np.mean([to_val_quantile(val_scores[m], scores[m])
+-                                          for m in ("xgb_hist", "gru")], axis=0)
++                                          for m in (best_xgb, "gru")], axis=0)
+ 
+     logger.info("\n" + "=" * 96)
+     logger.info(f"  {a.source.upper()} — teste: {len(rows['test']):,} transações, "
+diff --git a/tests/test_v2.py b/tests/test_v2.py
+index 3defaaf..97d52bf 100644
+--- a/tests/test_v2.py
++++ b/tests/test_v2.py
+@@ -58,9 +58,14 @@ def write_v2_raw(root: Path, n_cards: int = 60, seed: int = 0) -> None:
+                          "ProductCD": "WCHR"[c % 4], "card1": 1000 + c // 2, "card4": "visa",
+                          "card6": "debit", "addr1": 100 + c, "dist1": np.nan if c % 3 else 5.0,
+                          "P_emaildomain": "gmail.com", "C1": 1, "C2": 1, "C13": i, "C14": 1,
+-                         "D1": int(days[i]) - card_start})
++                         "D1": int(days[i]) - card_start, "D4": np.nan, "M4": ["M0", "M2", None][c % 3]})
+     (root / "data/raw/ieee-cis").mkdir(parents=True, exist_ok=True)
+-    pd.DataFrame(rows).to_csv(root / "data/raw/ieee-cis/train_transaction.csv", index=False)
++    tx = pd.DataFrame(rows)
++    tx.to_csv(root / "data/raw/ieee-cis/train_transaction.csv", index=False)
++    ident = tx[["TransactionID"]].iloc[::2].assign(
++        DeviceType=lambda d: np.where(d.TransactionID % 4 == 0, "mobile", "desktop"),
++        id_01=-5.0, id_12="Found")
++    ident.to_csv(root / "data/raw/ieee-cis/train_identity.csv", index=False)
+ 
+ 
+ @pytest.fixture
+@@ -77,7 +82,7 @@ def test_features_nao_olham_o_futuro(v2_project):
+     cut = raw["time"].quantile(0.6)
+     past = data_v2.add_history_features(data_v2.add_tx_features(
+         data_v2.sort_for_history(raw[raw["time"] < cut])))
+-    cols = data_v2.HIST_FEATURES + ["merchant_new"]
++    cols = data_v2.HIST_FEATURES + data_v2.RECENT_FEATURES + ["merchant_new"]
+     merged = past.merge(full, on=["entity", "time", "amount"], suffixes=("_p", "_f"))
+     assert len(merged) == len(past)
+     for c in cols:
+@@ -93,6 +98,11 @@ def test_contagens_de_janela(v2_project):
+     assert f["cnt_24h"].tolist() == [0, 1, 2, 0, 0, 1]
+     assert f["n_prev"].tolist() == [0, 1, 2, 3, 0, 1]
+     assert f["amt_vs_past_max"].iloc[1] > 0 and f["cat_new"].tolist() == [1, 0, 0, 0, 1, 0]
++    assert f["prev_amt_1"].tolist()[:2] == [-1.0, pytest.approx(np.log1p(10))]
++    assert f["prev_amt_1"].iloc[4] == -1.0                          # b não herda nada de a
++    assert f["amt_sum_1h_log"].iloc[1] == pytest.approx(np.log1p(10))
++    assert f["same_cat_cnt_24h"].tolist() == [0, 1, 2, 0, 0, 1]
++    assert f["night_cnt_24h"].tolist() == [0, 1, 2, 0, 0, 1]       # 00:00–00:30 contam como noite
+ 
+ 
+ def test_split_por_data_e_uid_do_ieee(v2_project):
+@@ -105,6 +115,11 @@ def test_split_por_data_e_uid_do_ieee(v2_project):
+     assert ieee["entity"].nunique() > ieee["entity"].str.split("_").str[0].nunique()
+     meta = json.loads(Path("data/processed/v2/ieee_meta.json").read_text())
+     assert meta["clock_is_real"] is False
++    f = meta["features"]
++    # colunas ampliadas e identidade entram pelos prefixos x_ (numérica) e k_ (categórica)
++    assert {"x_C1_log", "x_D1_norm", "x_id_01", "x_card2"} - set(f["tx_num"]) == {"x_card2"}  # card2 não existe no CSV
++    assert {"k_DeviceType_code", "k_M4_code", "k_id_12_code", "k_card6_code"} <= set(f["tx_codes"])
++    assert ieee["x_id_01"].isna().mean() == pytest.approx(0.5, abs=0.01)  # metade sem identidade
+ 
+ 
+ def test_janela_da_gru_respeita_a_entidade():
+@@ -127,6 +142,6 @@ def test_v2_ponta_a_ponta(v2_project):
+         data_v2.build(source)
+         run_v2.main(["--source", source, "--epochs", "2", "--bootstrap", "5", "--threads", "1"])
+         m = json.loads(Path(f"results/v2/{source}/metrics.json").read_text())
+-        assert [r["model"] for r in m["models"]] == ["xgb_tx", "xgb_hist", "gru", "ensemble"]
++        assert [r["model"] for r in m["models"]] == ["xgb_tx", "xgb_hist", "xgb_recent", "gru", "ensemble"]
+         assert m["ablation_gru"] is not None
+         assert Path(f"results/v2/{source}/gru.pt").exists()
