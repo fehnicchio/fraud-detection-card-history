@@ -6,6 +6,7 @@ Este projeto dá a cada transação financeira uma nota de suspeita, de 0 a 1, e
 
 - [Como funciona](#como-funciona)
 - [Resultados](#resultados)
+- [v2 - Histórico por cartão ou cliente](#v2--histórico-por-cartão-ou-cliente)
 - [Dados](#dados)
 - [Estrutura do repositório](#estrutura-do-repositório)
 - [Instalação](#instalação)
@@ -116,7 +117,50 @@ PR-AUC do TFT por fonte (teste):
 | ieee_cis | 7.500 | 20,0% | 0.2853 |
 | pix_fraud_br | 1.500 | 0,9% | 0.3644 |
 
-Com o mesmo protocolo para todos os modelos, o XGBoost com um resumo das 48 transações anteriores do canal (PR-AUC 0.6638) fica no mesmo nível do TFT (0.6558). O ganho vem do histórico, não da arquitetura: o resumo da janela sobe a PR-AUC do XGBoost de 0.6090 para 0.6638, e embaralhar o histórico do TFT a derruba de 0.6558 para 0.5199. Mas esse é o histórico do canal, não o do cliente. Ele informa em que trecho da sequência a transação está e, no canal credit_card, de qual fonte vêm as vizinhas, o que não existiria num sistema real. A análise por fonte mostra que o desempenho é quase todo do Sparkov (PR-AUC 0.93). No Kaggle (0.01, com 0,56% de fraude), o modelo praticamente não separa as classes, e no IEEE-CIS (0.29, com 20% de fraude) fica pouco acima do acaso. 
+Com o mesmo protocolo para todos os modelos, o XGBoost com um resumo das 48 transações anteriores do canal (PR-AUC 0.6638) fica no mesmo nível do TFT (0.6558). O ganho vem do histórico, não da arquitetura: o resumo da janela sobe a PR-AUC do XGBoost de 0.6090 para 0.6638, e embaralhar o histórico do TFT a derruba de 0.6558 para 0.5199. Mas esse é o histórico do canal, não o do cliente. Ele informa em que trecho da sequência a transação está e, no canal credit_card, de qual fonte vêm as vizinhas, o que não existiria num sistema real. A análise por fonte mostra que o desempenho é quase todo do Sparkov (PR-AUC 0.93). No Kaggle (0.01, com 0,56% de fraude), o modelo praticamente não separa as classes, e no IEEE-CIS (0.29, com 20% de fraude) fica pouco acima do acaso.
+
+## v2 — Histórico por cartão ou cliente
+
+A v1 mostrou que o histórico do canal funcionava sobretudo como detector de fonte. A v2 usa o histórico do **próprio cartão ou cliente**, com cada fonte num experimento separado, a base inteira com a taxa real de fraude e o split por data. Detalhes em [docs/V2.md](docs/V2.md).
+
+- **Sparkov** (sintético, cartão de crédito): 1,85 milhão de transações e 999 cartões. Teste com 277 mil transações e 0,33% de fraude.
+- **IEEE-CIS** (real, e-commerce): 590 mil transações, cliente identificado por um `uid` aproximado (`card1` + `addr1` + dia de início do cartão), com a tabela de identidade. Teste com 88 mil transações e 3,48% de fraude.
+
+Modelos: XGBoost só com a transação (`xgb_tx`), com agregados do histórico (`xgb_hist`), com o conteúdo das últimas transações (`xgb_recent`), uma GRU sobre as últimas 15 transações e a combinação do melhor XGBoost com a GRU. Limiares escolhidos na validação. Entre colchetes, o intervalo de 95% por bootstrap.
+
+**Sparkov**
+
+| Modelo | ROC-AUC | PR-AUC | Recall com 1% de falsos positivos |
+|---|---|---|---|
+| XGBoost, só a transação | 0.9973 | 0.850 [0.833, 0.868] | 94,1% |
+| XGBoost + agregados do histórico | 0.9985 | 0.923 [0.911, 0.934] | 96,5% |
+| XGBoost + conteúdo recente | 0.9998 | 0.989 [0.984, 0.993] | 99,4% |
+| GRU | 0.9997 | 0.988 [0.983, 0.992] | 99,7% |
+| Combinação | 0.9999 | 0.993 [0.989, 0.996] | 99,8% |
+
+Com o histórico embaralhado, a GRU cai de 0.988 para 0.222.
+
+**IEEE-CIS**
+
+| Modelo | ROC-AUC | PR-AUC | Recall com 1% de falsos positivos |
+|---|---|---|---|
+| XGBoost, só a transação | 0.8919 | 0.507 [0.488, 0.525] | 43,0% |
+| XGBoost + agregados do histórico | 0.8921 | 0.507 [0.490, 0.529] | 43,1% |
+| XGBoost + conteúdo recente | 0.8967 | 0.503 [0.486, 0.524] | 43,3% |
+| GRU | 0.8616 | 0.423 [0.407, 0.440] | 39,1% |
+| Combinação | 0.8940 | 0.493 [0.477, 0.512] | 42,4% |
+
+Com o histórico embaralhado, a GRU fica em 0.424, praticamente igual.
+
+**Conclusões**
+
+1. **O histórico do cliente importa quando a fraude aparece como comportamento.** No Sparkov, as fraudes vêm em rajadas no mesmo cartão. Ver as últimas transações levou a PR-AUC de 0.85 para 0.99.
+2. **A vantagem estava nas features, não na rede de sequência.** Com o conteúdo das últimas transações (valor somado em 24 h, valores das anteriores, compras noturnas recentes), o XGBoost empatou com a GRU. A combinação dos dois ganha pouco, dentro do intervalo de confiança.
+3. **Quando a base já entrega histórico, recalcular não ajuda.** No IEEE-CIS, as colunas `C` (contagens associadas ao cartão) e `D` (intervalos desde eventos anteriores) já resumem o histórico, e são as mais importantes do modelo. Ampliar as colunas levou a PR-AUC de 0.42 para 0.51, mas o histórico calculado por nós não acrescentou nada.
+4. **Para um sistema real, a escolha é o XGBoost com features de histórico recente.** Ele treina em minutos em CPU, responde rápido e permite explicar cada alerta. A GRU não compensou.
+
+O ROC-AUC de 0.89 no IEEE-CIS fica abaixo das melhores soluções da competição (~0.94–0.95). Parte da diferença vem das colunas `V1`–`V339`, que ainda não entraram (`--ieee-v`). Outra parte vem de técnicas que calculam médias e contagens usando a base inteira, inclusive o período de teste, o que não é possível em produção. Aqui todas as features usam só o passado de cada transação. Os conjuntos de teste também são diferentes, então a comparação é aproximada.
+
 
 ## Dados
 
