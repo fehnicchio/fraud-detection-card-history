@@ -11,8 +11,9 @@ Documentação interativa (Swagger): http://localhost:8000/docs
 Variável de ambiente opcional:
     TFT_SERVICE_DIR   pasta com os artefatos do serviço (default: results/run3/service)
 
-Contrato (sem estado): quem chama envia o canal, de 24 a 48 transações anteriores desse canal
-(do mais antigo ao mais recente) e a transação atual. O histórico não precisa de rótulo de fraude.
+Contrato (sem estado): quem chama envia o canal, as transações anteriores desse canal (do mais
+antigo ao mais recente; mínimo de metade da janela do modelo, 24 com a janela padrão de 48) e a
+transação atual. O histórico não precisa de rótulo de fraude. /health mostra min/max_history.
 """
 
 import logging
@@ -38,7 +39,7 @@ logger = logging.getLogger("tft_service")
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
 SERVICE_DIR = Path(os.environ.get("TFT_SERVICE_DIR", "results/run3/service"))
-MAX_HISTORY_PAYLOAD = 500  # limite de segurança do corpo; o modelo usa só as 48 mais recentes
+MAX_HISTORY_PAYLOAD = 500  # limite de segurança do corpo; o modelo usa só as mais recentes
 
 
 # ─────────────────────────────────────────────
@@ -55,7 +56,7 @@ class PredictRequest(BaseModel):
     history: List[Transaction] = Field(
         max_length=MAX_HISTORY_PAYLOAD,
         description="Transações anteriores do MESMO canal, da mais antiga para a mais recente "
-                    "(mínimo 24; o modelo usa as 48 mais recentes)",
+                    "(mínimo e máximo em /health; padrão: 24 e 48)",
     )
     current: Transaction = Field(description="Transação que será pontuada")
 

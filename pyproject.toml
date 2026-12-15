@@ -1,0 +1,9 @@
+# Só configuração de ferramentas. O projeto não vira pacote instalável de propósito:
+# os checkpoints registram a loss como `tft_losses.WeightedBCELoss`, então os módulos de
+# src/models precisam continuar importáveis por esse nome de nível superior.
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src/models", "src/service", "src/data"]
+markers = ["slow: treina um TFT minúsculo de ponta a ponta (~1 min em CPU)"]
+filterwarnings = ["ignore::DeprecationWarning", "ignore::UserWarning"]

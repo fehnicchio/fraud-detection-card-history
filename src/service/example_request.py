@@ -17,7 +17,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-HISTORY = 48
+HISTORY = 48  # padrão; o valor real vem do /health
 
 
 def load_channel_rows(csv_path: Path, channel: str) -> list:
@@ -41,10 +41,18 @@ def main():
     parser.add_argument("--csv", default="data/processed/unified/test_unified.csv")
     parser.add_argument("--channel", default="credit_card")
     parser.add_argument("--k", type=int, default=100,
-                        help="posição da transação atual dentro do canal (precisa ser >= 48)")
+                        help="posição da transação atual dentro do canal (precisa ser >= histórico)")
     parser.add_argument("--fraud", action="store_true",
-                        help="usa a primeira fraude real do canal (posição >= 48)")
+                        help="usa a primeira fraude real do canal (com histórico completo)")
     args = parser.parse_args()
+
+    global HISTORY
+    try:
+        with urllib.request.urlopen(f"{args.url}/health", timeout=10) as resp:
+            HISTORY = int(json.loads(resp.read()).get("max_history", HISTORY))
+    except urllib.error.URLError as e:
+        raise SystemExit(f"Não consegui falar com {args.url}: {e.reason}\n"
+                         "O servidor está rodando? (uvicorn app:app --app-dir src/service --port 8000)")
 
     rows = load_channel_rows(Path(args.csv), args.channel)
     if len(rows) <= HISTORY:
@@ -54,7 +62,7 @@ def main():
     if args.fraud:
         k = next((i for i in range(HISTORY, len(rows)) if int(float(rows[i]["is_fraud"])) == 1), None)
         if k is None:
-            raise SystemExit("Nenhuma fraude encontrada a partir da posição 48 neste canal.")
+            raise SystemExit(f"Nenhuma fraude encontrada a partir da posição {HISTORY} neste canal.")
     if not HISTORY <= k < len(rows):
         raise SystemExit(f"--k deve estar entre {HISTORY} e {len(rows) - 1}.")
 

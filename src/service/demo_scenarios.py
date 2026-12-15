@@ -33,7 +33,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-HISTORY = 48
+HISTORY = 48  # padrão; o valor real vem do /health
 DAYS = ["segunda", "terça", "quarta", "quinta", "sexta", "sábado", "domingo"]
 
 
@@ -122,7 +122,7 @@ def describe(item: dict, rows_by_channel: dict) -> str:
     cur = item["payload"]["current"]
     amounts = [t["amount"] for t in item["payload"]["history"]]
     med = statistics.median(amounts)
-    ratio = f"{cur['amount'] / med:.1f}x a mediana das 48 anteriores" if med > 0 else "mediana do histórico é zero"
+    ratio = f"{cur['amount'] / med:.1f}x a mediana das {HISTORY} anteriores" if med > 0 else "mediana do histórico é zero"
     return (f"canal {item['channel']} | valor {cur['amount']:.2f} ({ratio}) | "
             f"{cur['hour']}h de {DAYS[cur['day_of_week']]}")
 
@@ -185,7 +185,10 @@ def main():
     if status != 200:
         raise SystemExit(f"/health respondeu {status}: {health}")
     threshold = float(health["threshold"])
-    print(f"Serviço: {health['model']} | limiar {threshold} | canais {health['channels']}")
+    global HISTORY
+    HISTORY = int(health.get("max_history", HISTORY))  # janela do checkpoint servido
+    print(f"Serviço: {health['model']} | limiar {threshold} | canais {health['channels']} "
+          f"| histórico {HISTORY}")
 
     rows_by_channel = load_rows_by_channel(Path(args.csv))
     candidates = {0: [], 1: []}

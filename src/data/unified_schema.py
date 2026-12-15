@@ -32,13 +32,25 @@ Schema Unificado:
 └─────────────────────────────────────────────────────┘
 """
 
+import argparse
+import logging
+import sys
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
-from pathlib import Path
-from sklearn.preprocessing import StandardScaler
-import logging
+
+# Uma única implementação do z-score para dados, treino e serviço (src/models/tft_features.py)
+_MODELS_DIR = Path(__file__).resolve().parents[1] / "models"
+if str(_MODELS_DIR) not in sys.path:
+    sys.path.insert(0, str(_MODELS_DIR))
+from tft_features import compute_features, fit_amount_stats, save_stats  # noqa: E402
 
 logger = logging.getLogger(__name__)
+
+# Fontes cujo relógio NÃO é a hora real: o tempo é contado a partir de uma referência
+# desconhecida, então hour/day_of_week são deslocados (no Kaggle, day_of_week só vale 0 ou 1).
+SOURCES_WITHOUT_REAL_CLOCK = ["creditcard_kaggle", "ieee_cis"]
 
 UNIFIED_COLUMNS = [
     'timestamp', 'amount', 'amount_log',
@@ -48,6 +60,9 @@ UNIFIED_COLUMNS = [
     'dow_sin', 'dow_cos', 'channel_encoded',
     'source_encoded', 'amount_bin',
 ]
+
+# O z-score só existe depois do split: média e desvio vêm apenas do treino.
+BASE_COLUMNS = [c for c in UNIFIED_COLUMNS if c != 'amount_zscore']
 
 
 # ─── Loaders por dataset ──────────────────────────────────────────────────────
@@ -156,6 +171,7 @@ class DatasetLoader:
     @staticmethod
     def load_pix_fraud(
         path: str = "data/raw/pix-fraud/comprovantes_pix_10000_anomalias.csv",
+        columns: dict = None,
     ) -> pd.DataFrame:
         """PIX Fraud BR dataset — com detecção automática de separador."""
         if not Path(path).exists():
@@ -175,47 +191,64 @@ class DatasetLoader:
         logger.info(f"  Colunas: {list(df.columns)}")
         logger.info(f"  Shape: {df.shape}")
 
-        # Mapeamento flexível de colunas
-        def find_col(df, keywords):
-            for col in df.columns:
-                if any(kw in col.lower() for kw in keywords):
-                    return col
-            return None
+        # Mapeamento de colunas: primeiro nome exato (sem diferenciar maiúsculas), depois
+        # trecho do nome. Se o trecho bater em mais de uma coluna, para com erro em vez de
+        # escolher uma ao acaso. Para fixar a escolha, passe `columns={"amount": ..., ...}`.
+        columns = dict(columns or {})
 
-        amount_col    = find_col(df, ['valor', 'amount', 'amt', 'value'])
-        timestamp_col = find_col(df, ['datahora', 'data', 'date', 'time', 'timestamp'])
-        fraud_col     = find_col(df, ['anomalia', 'fraud', 'fraude', 'is_fraud', 'label'])
+        def find_col(role, exact, partial):
+            if role in columns:
+                if columns[role] not in df.columns:
+                    raise ValueError(f"PIX: coluna '{columns[role]}' ({role}) não existe. "
+                                     f"Disponíveis: {list(df.columns)}")
+                return columns[role]
+            lower = {c.lower().strip(): c for c in df.columns}
+            for name in exact:
+                if name in lower:
+                    return lower[name]
+            hits = [c for c in df.columns if any(kw in c.lower() for kw in partial)]
+            if len(hits) > 1:
+                raise ValueError(f"PIX: mais de uma coluna candidata para {role}: {hits}. "
+                                 f"Informe qual usar em columns={{'{role}': ...}}")
+            return hits[0] if hits else None
+
+        amount_col    = find_col('amount',    ['valor', 'amount', 'amt', 'value'], ['valor', 'amount'])
+        timestamp_col = find_col('timestamp', ['datahora', 'data_hora', 'timestamp', 'datetime'],
+                                 ['datahora', 'data_hora', 'timestamp'])
+        fraud_col     = find_col('fraud',     ['anomalia', 'is_fraud', 'fraude', 'fraud', 'label'],
+                                 ['anomalia', 'fraud'])
 
         logger.info(f"  Mapeamento: amount={amount_col} | "
                     f"timestamp={timestamp_col} | fraud={fraud_col}")
 
         if not all([amount_col, timestamp_col, fraud_col]):
-            logger.error("Não foi possível mapear colunas do PIX Fraud")
-            logger.info(f"  Colunas disponíveis: {list(df.columns)}")
-            return pd.DataFrame()
+            raise ValueError(f"PIX: não consegui mapear as colunas. Disponíveis: {list(df.columns)}")
 
-        # Processar valores
-        amount_vals = pd.to_numeric(
-            df[amount_col].astype(str).str.replace(',', '.', regex=False),
-            errors='coerce'
-        ).fillna(0)
+        # Valores: aceita "1234.56", "1234,56" e "1.234,56". Valor ilegível descarta a linha
+        # (antes virava 0, o que criava transações falsas de valor zero).
+        raw_amount = df[amount_col].astype(str).str.strip()
+        br_format = raw_amount.str.contains(',', regex=False)
+        raw_amount = raw_amount.where(
+            ~br_format,
+            raw_amount.str.replace('.', '', regex=False).str.replace(',', '.', regex=False),
+        )
+        amount_vals = pd.to_numeric(raw_amount, errors='coerce')
+        n_bad_amount = int(amount_vals.isna().sum())
+        if n_bad_amount:
+            logger.warning(f"  PIX: {n_bad_amount} valores ilegíveis descartados")
 
-        # Processar timestamp — suporte a múltiplos formatos brasileiros e ISO
+        # Timestamp — formatos brasileiros e ISO
         ts_raw = df[timestamp_col]
-        FALLBACK_TS = 1_700_000_000  # 2023-11-15, plausível para PIX
 
         # Formatos candidatos (ordem: mais específico → mais genérico)
         FORMATS_TO_TRY = [
             "%d/%m/%Y %H:%M:%S",   # 15/11/2023 14:30:00  (BR padrão)
             "%d/%m/%Y %H:%M",      # 15/11/2023 14:30
-            "%d/%m/%Y",            # 15/11/2023
             "%Y-%m-%d %H:%M:%S",   # 2023-11-15 14:30:00  (ISO)
             "%Y-%m-%dT%H:%M:%S",   # 2023-11-15T14:30:00  (ISO 8601)
-            "%Y-%m-%d",            # 2023-11-15
             "%d-%m-%Y %H:%M:%S",   # 15-11-2023 14:30:00
         ]
 
-        # Mostrar amostra para debug
         sample_vals = ts_raw.dropna().head(3).tolist()
         logger.info(f"  PIX DataHora amostra: {sample_vals}")
 
@@ -228,55 +261,46 @@ class DatasetLoader:
                 logger.info(f"  PIX timestamp formato detectado: '{fmt}' ({n_ok}/{len(ts_raw)} ok)")
                 break
 
-        # Fallback final: format='mixed'
         if ts is None:
             ts = pd.to_datetime(ts_raw, format='mixed', dayfirst=True, errors='coerce')
-            n_ok = ts.notna().sum()
-            logger.info(f"  PIX timestamp formato='mixed' dayfirst=True ({n_ok}/{len(ts_raw)} ok)")
+            logger.info(f"  PIX timestamp formato='mixed' dayfirst=True "
+                        f"({ts.notna().sum()}/{len(ts_raw)} ok)")
 
-        try:
-            hours = ts.dt.hour.fillna(0).astype(int)
-            dows  = ts.dt.dayofweek.fillna(0).astype(int)
+        # Timestamp inválido descarta a linha (antes virava uma data fixa, e as linhas
+        # empatadas ficavam em ordem arbitrária dentro do canal).
+        ts_unix = (ts - pd.Timestamp("1970-01-01")) // pd.Timedelta(seconds=1)
+        valid_ts = ts.notna() & ts_unix.between(1e9, 2e10)
+        n_bad_ts = int((~valid_ts).sum())
+        if n_bad_ts:
+            logger.warning(f"  PIX: {n_bad_ts} timestamps inválidos descartados")
 
-            # Converter para Unix segundos
-            ts_unix = ts.apply(lambda x: x.timestamp() if pd.notna(x) else np.nan)
-
-            # Validar: Unix válido é > 1e9 (após 2001) e < 2e10 (antes de 2634)
-            valid_mask = ts_unix.between(1e9, 2e10)
-            n_invalid  = (~valid_mask).sum()
-            if n_invalid > 0:
-                logger.warning(f"  PIX: {n_invalid} timestamps inválidos → fallback {FALLBACK_TS}")
-            ts_unix = ts_unix.where(valid_mask, FALLBACK_TS)
-            logger.info(f"  PIX timestamp range: {ts_unix.min():.0f} → {ts_unix.max():.0f}")
-
-        except Exception as e:
-            logger.warning(f"  Erro ao processar timestamp PIX: {e}")
-            ts_unix = pd.Series([FALLBACK_TS] * len(ts_raw))
-            hours   = pd.Series([0] * len(ts_raw))
-            dows    = pd.Series([0] * len(ts_raw))
-
-        # Processar fraud label
+        # Rótulo: valor desconhecido é erro, não "normal"
         fraud_raw = df[fraud_col].astype(str).str.lower().str.strip()
         fraud_vals = fraud_raw.map({
             '1': 1, 'true': 1, 'sim': 1, 'yes': 1, 'fraud': 1,
             'fraude': 1, 'anomalia': 1, '1.0': 1,
             '0': 0, 'false': 0, 'nao': 0, 'não': 0, 'no': 0,
             'normal': 0, '0.0': 0,
-        }).fillna(0).astype(int)
+        })
+        unknown = sorted(fraud_raw[fraud_vals.isna()].unique().tolist())
+        if unknown:
+            raise ValueError(f"PIX: rótulos não reconhecidos em '{fraud_col}': {unknown[:10]}")
 
         result = pd.DataFrame({
             'timestamp':   ts_unix.astype(float),
             'amount':      amount_vals,
             'amount_log':  np.log1p(amount_vals.abs()),
-            'hour':        hours,
-            'day_of_week': dows,
+            'hour':        ts.dt.hour,
+            'day_of_week': ts.dt.dayofweek,
             'channel':     'pix',
             'source':      'pix_fraud_br',
-            'is_fraud':    fraud_vals,
+            'is_fraud':    fraud_vals.astype(int),
         })
 
         # Remover linhas inválidas
-        result = result.dropna(subset=['timestamp', 'amount'])
+        result = result[valid_ts & amount_vals.notna()].copy()
+        result['hour'] = result['hour'].astype(int)
+        result['day_of_week'] = result['day_of_week'].astype(int)
         result = result[result['amount'] >= 0]
 
         logger.info(f"  PIX: {len(result):,} transações | "
@@ -292,10 +316,10 @@ class UnifiedDatasetBuilder:
     """Constrói o dataset unificado a partir de múltiplas fontes."""
 
     def __init__(self):
-        self.loader              = DatasetLoader()
-        self.scalers_by_channel  = {}   # FIX: um scaler por canal
-        self.channel_map         = {}   # FIX: encoding persistente
-        self.source_map          = {}   # FIX: encoding persistente
+        self.loader       = DatasetLoader()
+        self.channel_map  = {}   # encoding persistente
+        self.source_map   = {}   # encoding persistente
+        self.amount_stats = {}   # média/desvio do valor por canal, ajustados SÓ no treino
 
     def _add_cyclic_features(self, df: pd.DataFrame) -> pd.DataFrame:
         """Adiciona features cíclicas para hora e dia da semana."""
@@ -307,34 +331,40 @@ class UnifiedDatasetBuilder:
         df['is_weekend'] = (df['day_of_week'] >= 5).astype(int)
         return df
 
-    def _add_amount_zscore(self, df: pd.DataFrame, fit: bool = True) -> pd.DataFrame:
-        """
-        Adiciona Z-score do valor por canal.
-        FIX: um scaler separado por canal, armazenado em self.scalers_by_channel.
-        """
+    def _add_amount_zscore(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Z-score do valor por canal com as estatísticas de self.amount_stats (fit no treino).
+        Usa a mesma função do serviço (tft_features.compute_features)."""
         df = df.copy()
-        df['amount_zscore'] = 0.0
-
-        for channel in df['channel'].unique():
-            mask = df['channel'] == channel
-            vals = df.loc[mask, 'amount'].values.reshape(-1, 1)
-
-            if fit:
-                scaler = StandardScaler()
-                df.loc[mask, 'amount_zscore'] = scaler.fit_transform(vals).ravel()
-                self.scalers_by_channel[channel] = scaler          # FIX: salva por canal
-            else:
-                if channel not in self.scalers_by_channel:
-                    logger.warning(f"Scaler não encontrado para canal '{channel}', usando fit.")
-                    scaler = StandardScaler()
-                    df.loc[mask, 'amount_zscore'] = scaler.fit_transform(vals).ravel()
-                    self.scalers_by_channel[channel] = scaler
-                else:
-                    df.loc[mask, 'amount_zscore'] = (
-                        self.scalers_by_channel[channel].transform(vals).ravel()  # FIX: canal correto
-                    )
-
+        df['amount_zscore'] = compute_features(df, self.amount_stats)['amount_zscore']
         return df
+
+    @staticmethod
+    def _sample_source(df: pd.DataFrame, max_n: int, sampling: str, seed: int) -> pd.DataFrame:
+        """
+        Limita uma fonte a max_n linhas.
+
+        rows  (comportamento original): todas as fraudes até max_n/5 + normais sorteadas.
+              Infla a taxa de fraude, mas quebra a densidade temporal: as fraudes ficam
+              vizinhas na sequência do canal e o histórico passa a "ver" rajadas de fraude.
+        block: um bloco CONTÍNUO de max_n transações (início sorteado). Mantém a taxa e a
+              densidade reais da fonte, o que deixa o histórico do canal honesto.
+        """
+        if not max_n or len(df) <= max_n:
+            return df
+        if sampling == "block":
+            df = df.sort_values('timestamp', kind='stable').reset_index(drop=True)
+            start = int(np.random.default_rng(seed).integers(0, len(df) - max_n + 1))
+            return df.iloc[start:start + max_n].reset_index(drop=True)
+        if sampling != "rows":
+            raise ValueError(f"sampling inválido: {sampling!r} (use 'rows' ou 'block')")
+        fraud    = df[df['is_fraud'] == 1]
+        normal   = df[df['is_fraud'] == 0]
+        n_fraud  = min(len(fraud),  max_n // 5)
+        n_normal = min(len(normal), max_n - n_fraud)
+        return pd.concat([
+            fraud.sample(n=n_fraud,   random_state=seed),
+            normal.sample(n=n_normal, random_state=seed),
+        ]).sort_values('timestamp', kind='stable').reset_index(drop=True)
 
     def _add_encoded_columns(self, df: pd.DataFrame, fit: bool = True) -> pd.DataFrame:
         """
@@ -375,19 +405,24 @@ class UnifiedDatasetBuilder:
         self,
         max_per_source: int = None,
         save_path:      str = "data/processed/unified/",
+        sampling:       str = "rows",
+        seed:           int = 42,
     ) -> pd.DataFrame:
         """
-        Carrega, unifica e salva o dataset.
+        Carrega, unifica e salva o dataset (sem amount_zscore: ele é criado no split,
+        com estatísticas só do treino).
 
         Args:
             max_per_source: Limite de registros por fonte (None = todos)
             save_path:      Onde salvar
+            sampling:       'rows' (original) ou 'block' (bloco contínuo de tempo)
+            seed:           Semente da amostragem
 
         Returns:
             DataFrame unificado
         """
         logger.info("=" * 55)
-        logger.info("  Construindo Dataset Unificado")
+        logger.info(f"  Construindo Dataset Unificado (amostragem: {sampling})")
         logger.info("=" * 55)
 
         dfs = []
@@ -401,29 +436,14 @@ class UnifiedDatasetBuilder:
         ]
 
         for name, load_fn in loaders:
-            try:
-                df = load_fn()
-                if df.empty:
-                    logger.warning(f"  ⚠️  {name}: sem dados")
-                    continue
-
-                # Limitar por fonte se necessário
-                if max_per_source and len(df) > max_per_source:
-                    # Manter proporção de fraudes
-                    fraud    = df[df['is_fraud'] == 1]
-                    normal   = df[df['is_fraud'] == 0]
-                    n_fraud  = min(len(fraud),  max_per_source // 5)
-                    n_normal = min(len(normal), max_per_source - n_fraud)
-                    df = pd.concat([
-                        fraud.sample(n=n_fraud,   random_state=42),
-                        normal.sample(n=n_normal, random_state=42),
-                    ]).sort_values('timestamp').reset_index(drop=True)
-
-                dfs.append(df)
-                logger.info(f"  ✅ {name}: {len(df):,} registros")
-
-            except Exception as e:
-                logger.error(f"  ❌ {name}: {e}")
+            df = load_fn()   # erro de leitura/mapeamento agora interrompe o build
+            if df.empty:
+                logger.warning(f"  ⚠️  {name}: sem dados")
+                continue
+            df = self._sample_source(df, max_per_source, sampling, seed)
+            dfs.append(df)
+            logger.info(f"  ✅ {name}: {len(df):,} registros | "
+                        f"fraude {df['is_fraud'].mean()*100:.2f}%")
 
         if not dfs:
             logger.error("Nenhum dataset carregado!")
@@ -433,35 +453,33 @@ class UnifiedDatasetBuilder:
         logger.info("\nCombinando datasets...")
         unified = pd.concat(dfs, ignore_index=True)
 
-        # 3. Ordenar por timestamp
-        unified = unified.sort_values('timestamp').reset_index(drop=True)
+        # 3. Ordenar por timestamp (ordenação ESTÁVEL: empates mantêm a ordem do arquivo
+        #    e o time_idx sai igual em toda execução)
+        unified = unified.sort_values('timestamp', kind='stable').reset_index(drop=True)
 
         # 4. Features cíclicas
         unified = self._add_cyclic_features(unified)
 
-        # 5. Z-score por canal (FIX: scaler separado por canal)
-        unified = self._add_amount_zscore(unified, fit=True)
-
-        # 6. Encoded columns + amount_bin (FIX: colunas que faltavam)
+        # 5. Encoded columns + amount_bin
         unified = self._add_encoded_columns(unified, fit=True)
 
-        # 7. Limpar NaN
+        # 6. Limpar NaN
         unified = unified.dropna(subset=['timestamp', 'amount', 'is_fraud'])
         unified['hour']        = unified['hour'].fillna(0).astype(int)
         unified['day_of_week'] = unified['day_of_week'].fillna(0).astype(int)
 
-        # 8. Garantir tipos corretos
+        # 7. Garantir tipos corretos
         unified['is_fraud']  = unified['is_fraud'].astype(int)
         unified['timestamp'] = unified['timestamp'].astype(float)
 
-        # 9. FIX: Filtrar e ordenar pelas colunas do schema (falha ruidosa se faltar alguma)
-        unified = unified[UNIFIED_COLUMNS]
+        # 8. Filtrar e ordenar pelas colunas do schema (falha ruidosa se faltar alguma)
+        unified = unified[BASE_COLUMNS]
 
-        # 10. Salvar
+        # 9. Salvar
         Path(save_path).mkdir(parents=True, exist_ok=True)
         unified.to_csv(f"{save_path}/unified_fraud.csv", index=False)
 
-        # 11. Relatório
+        # 10. Relatório
         self._print_report(unified)
 
         return unified
@@ -510,7 +528,7 @@ class UnifiedDatasetBuilder:
         splits = {'train': [], 'val': [], 'test': []}
 
         for channel, grp in df.groupby('channel'):
-            grp = grp.sort_values('timestamp').reset_index(drop=True)
+            grp = grp.sort_values('timestamp', kind='stable').reset_index(drop=True)
             n     = len(grp)
             n_tr  = int(n * train_ratio)
             n_val = int(n * val_ratio)
@@ -532,10 +550,18 @@ class UnifiedDatasetBuilder:
                     f"ts [{split['timestamp'].min():.3e} → {split['timestamp'].max():.3e}]"
                 )
 
-        # Concatenar e ordenar por timestamp
-        train = pd.concat(splits['train']).sort_values('timestamp').reset_index(drop=True)
-        val   = pd.concat(splits['val']).sort_values('timestamp').reset_index(drop=True)
-        test  = pd.concat(splits['test']).sort_values('timestamp').reset_index(drop=True)
+        # Concatenar e ordenar por timestamp (estável)
+        train = pd.concat(splits['train']).sort_values('timestamp', kind='stable').reset_index(drop=True)
+        val   = pd.concat(splits['val']).sort_values('timestamp', kind='stable').reset_index(drop=True)
+        test  = pd.concat(splits['test']).sort_values('timestamp', kind='stable').reset_index(drop=True)
+
+        # Z-score do valor: média/desvio SÓ do treino, aplicados nos três splits.
+        # As estatísticas são gravadas para o treino do TFT e para o serviço usarem as mesmas.
+        self.amount_stats = fit_amount_stats(train)
+        train, val, test = (self._add_amount_zscore(d)[UNIFIED_COLUMNS] for d in (train, val, test))
+        Path(save_path).mkdir(parents=True, exist_ok=True)
+        save_stats(self.amount_stats, Path(save_path) / "feature_stats.json",
+                   note="mean/std populacional (ddof=0) por canal, ajustados só no treino")
 
         # Verificação de sobreposição temporal POR CANAL (correto para multi-época)
         logger.info(f"\n  Verificação de sobreposição temporal por canal:")
@@ -564,7 +590,6 @@ class UnifiedDatasetBuilder:
         else:
             logger.warning("  ⚠️  Leakage detectado — verifique os canais marcados acima.")
 
-        Path(save_path).mkdir(parents=True, exist_ok=True)
         train.to_csv(f"{save_path}/train_unified.csv", index=False)
         val.to_csv(f"{save_path}/val_unified.csv",     index=False)
         test.to_csv(f"{save_path}/test_unified.csv",   index=False)
@@ -597,16 +622,24 @@ class UnifiedDatasetBuilder:
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
-    builder = UnifiedDatasetBuilder()
+    parser = argparse.ArgumentParser(description="Une as fontes e faz o split temporal")
+    parser.add_argument("--max-per-source", type=int, default=50000,
+                        help="limite de linhas por fonte (0 = sem limite)")
+    parser.add_argument("--sampling", choices=["rows", "block"], default="rows",
+                        help="rows: original (fraudes + normais sorteadas, taxa inflada); "
+                             "block: bloco contínuo de tempo, taxa e densidade reais")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--out", default="data/processed/unified/")
+    args = parser.parse_args()
 
-    # Construir dataset unificado
-    # max_per_source=50000 para não demorar demais
-    unified = builder.build(max_per_source=50000)
+    builder = UnifiedDatasetBuilder()
+    unified = builder.build(max_per_source=args.max_per_source or None, save_path=args.out,
+                            sampling=args.sampling, seed=args.seed)
 
     if not unified.empty:
-        # Split temporal
-        train, val, test = builder.split_temporal(unified)
+        train, val, test = builder.split_temporal(unified, save_path=args.out)
 
         print(f"\n✅ Dataset unificado pronto!")
-        print(f"   Salvo em: data/processed/unified/")
-        print(f"   Arquivos: unified_fraud.csv, train_unified.csv, val_unified.csv, test_unified.csv")
+        print(f"   Salvo em: {args.out}")
+        print(f"   Arquivos: unified_fraud.csv, train_unified.csv, val_unified.csv, "
+              f"test_unified.csv, feature_stats.json")

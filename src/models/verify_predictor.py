@@ -3,7 +3,7 @@ verify_predictor.py — Confere que o caminho do SERVIÇO (tft_predictor.py) dá
 que o pipeline de AVALIAÇÃO do Run 3.
 
 Para cada linha sorteada do conjunto de teste, monta a janela como o serviço receberia
-(as 48 transações anteriores do canal + a atual), pede o score ao TFTPredictor e compara com a
+(as N transações anteriores do canal + a atual, N = janela do checkpoint), pede o score ao TFTPredictor e compara com a
 probabilidade salva em results/run3/test_proba.npy (gerada no treino/avaliação do Run 3).
 
 Coloque em src/models/ e rode a partir da RAIZ do projeto:
@@ -37,48 +37,42 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
-    from pytorch_forecasting import TimeSeriesDataSet
-    from tft_model_v3 import MAX_ENCODER_LENGTH, RESULTS_PATH, load_splits, make_dataset
+    import pandas as pd
+    from tft_model_v3 import RESULTS_PATH, load_splits
     from tft_predictor import TFTPredictor
 
     proba_path = RESULTS_PATH / "test_proba.npy"
-    if not proba_path.exists():
-        raise SystemExit(f"Não achei {proba_path}. Ele é gerado pelo tft_model_v3.py ao fim do treino.")
+    index_path = RESULTS_PATH / "test_index.csv"
+    if not proba_path.exists() or not index_path.exists():
+        raise SystemExit(f"Não achei {proba_path} e {index_path}. Eles são gerados pelo "
+                         "tft_model_v3.py ao fim do treino (ou com --eval-only).")
 
     print("\n[1/3] Carregando dados e predictor...")
-    train_df, val_df, test_df = load_splits()
-    training, _ = make_dataset(train_df, val_df)
     predictor = TFTPredictor(RESULTS_PATH / "service")
+    window = predictor.max_history
+    train_df, val_df, test_df = load_splits(encoder_length=window)
     ref_proba = np.load(proba_path)
+    ref_index = pd.read_csv(index_path)
+    if len(ref_index) != len(ref_proba):
+        raise SystemExit("test_proba.npy e test_index.csv são de rodadas diferentes; avalie de novo.")
+    # Cada score salvo corresponde a uma transação (canal, time_idx), já com histórico completo
+    position = {(c, int(t)): i for i, (c, t) in enumerate(zip(ref_index["channel"], ref_index["time_idx"]))}
 
-    # Mapeia cada probabilidade salva para a linha (canal, time_idx) que ela prevê
-    ds = TimeSeriesDataSet.from_dataset(
-        training, test_df, predict=False, stop_randomization=True, allow_missing_timesteps=True)
-    decoded = ds.decoded_index.reset_index(drop=True)
-    if len(decoded) != len(ref_proba):
-        raise SystemExit(
-            f"test_proba.npy tem {len(ref_proba):,} valores e o dataset de teste tem {len(decoded):,} janelas. "
-            "O arquivo é de outra rodada; rode o tft_model_v3.py de novo ou me avise.")
-    # Só as amostras com janela completa (48 + 1). O dataset de avaliação também inclui amostras
-    # com janela curta (início de cada canal e cópias truncadas da última linha de cada canal);
-    # essas não correspondem ao que o serviço recebe com 48 de histórico.
-    full = (decoded["time_idx_last"] - decoded["time_idx_first"] + 1) == MAX_ENCODER_LENGTH + 1
-    position = {
-        (c, int(t)): i
-        for i, (c, t, ok) in enumerate(zip(decoded["channel"], decoded["time_idx_first_prediction"], full))
-        if ok
-    }
+    # histórico = transações anteriores do canal, incluindo o fim de treino/val (como na avaliação)
+    all_df = pd.concat([train_df, val_df, test_df], ignore_index=True)
 
-    print(f"\n[2/3] Comparando {args.n} linhas por canal (janela de {MAX_ENCODER_LENGTH} + atual)...")
+    print(f"\n[2/3] Comparando {args.n} linhas por canal (janela de {window} + atual)...")
     rng = np.random.default_rng(args.seed)
     diffs, flips, times = [], 0, []
     thr = predictor.threshold
 
-    for channel, grp in test_df.groupby("channel"):
-        grp = grp.reset_index(drop=True)
-        n = min(args.n, len(grp) - MAX_ENCODER_LENGTH)
-        for k in rng.choice(np.arange(MAX_ENCODER_LENGTH, len(grp)), n, replace=False):
-            history = grp.iloc[k - MAX_ENCODER_LENGTH:k][FIELDS].to_dict("records")
+    for channel, grp in all_df.groupby("channel"):
+        grp = grp.sort_values("time_idx").reset_index(drop=True)
+        test_rows = np.flatnonzero(grp["time_idx"].isin(test_df.loc[test_df["channel"] == channel, "time_idx"])
+                                   .to_numpy() & (np.arange(len(grp)) >= window))
+        n = min(args.n, len(test_rows))
+        for k in rng.choice(test_rows, n, replace=False):
+            history = grp.iloc[k - window:k][FIELDS].to_dict("records")
             current = grp.iloc[k][FIELDS].to_dict()
 
             t0 = time.perf_counter()

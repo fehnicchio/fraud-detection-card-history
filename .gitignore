@@ -28,3 +28,8 @@ Thumbs.db
 *.pt
 *.pth
 *.ckpt
+# Logs do Lightning (o treino atual usa logger=False; estes eram de execuções antigas)
+lightning_logs/
+
+# Testes
+.pytest_cache/

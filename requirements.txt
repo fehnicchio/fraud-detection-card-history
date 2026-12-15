@@ -1,35 +1,30 @@
-# ── Deep Learning ─────────────────────────────────────
-torch>=2.0.0
-pytorch-lightning>=2.0.0
+# Dependências do projeto (treino, avaliação, baselines e API).
+# Testado com Python 3.12 em CPU. As versões exatas testadas estão em requirements-lock.txt.
+#
+#   pip install -r requirements.txt               # uso normal
+#   pip install -r requirements-dev.txt           # + testes
+#
+# Os checkpoints (.ckpt) e o dataset_params.pkl guardam objetos do pytorch-forecasting e do
+# Lightning: para carregá-los, use as mesmas versões do treino. Por isso pytorch-forecasting
+# fica fixo e o Lightning fica limitado à série 2.x aceita por ele.
 
-# ── Time Series ───────────────────────────────────────
-pytorch-forecasting>=1.0.0
-darts>=0.27.0
+# ── Deep learning ─────────────────────────────────────
+torch>=2.2,<3
+pytorch-forecasting==1.8.0
+# O código importa `lightning.pytorch`. O pytorch-forecasting 1.8.0 aceita lightning >=2.0,<2.7,
+# exceto 2.6.2 e 2.6.3.
+lightning>=2.4,<2.7,!=2.6.2,!=2.6.3
+# `pytorch_lightning` não é importado pelo código atual; fica para carregar artefatos antigos.
+# Mantenha a MESMA versão do `lightning` (o próprio `lightning` já depende dele).
+pytorch-lightning>=2.4,<2.7,!=2.6.2,!=2.6.3
 
-# ── Data Science ──────────────────────────────────────
-numpy>=1.24.0
-pandas>=2.0.0
-scikit-learn>=1.3.0
-scipy>=1.11.0
+# ── Dados e modelos de comparação ─────────────────────
+numpy>=1.26,<3
+pandas>=2.2,<3.1
+scikit-learn>=1.4,<2
+xgboost>=2.0,<4
 
-# ── Visualização ──────────────────────────────────────
-matplotlib>=3.7.0
-plotly>=5.17.0
-seaborn>=0.12.0
-
-# ── Dataset ───────────────────────────────────────────
-kaggle>=1.6.0
-datasets>=2.14.0
-
-# ── API e Utils ───────────────────────────────────────
-fastapi>=0.100.0
-uvicorn>=0.23.0
-python-dotenv>=1.0.0
-pyyaml>=6.0.0
-
-# ── Jupyter ───────────────────────────────────────────
-jupyter>=1.0.0
-ipykernel>=6.25.0
-
-# ── Testes ────────────────────────────────────────────
-pytest>=8.0.0
+# ── API ───────────────────────────────────────────────
+fastapi>=0.110
+uvicorn>=0.29
+pydantic>=2.5,<3

@@ -33,9 +33,10 @@ RAW_COLUMNS = ["channel", "amount", "hour", "day_of_week"]
 def fit_amount_stats(df: pd.DataFrame) -> dict:
     """
     Média e desvio-padrão do valor por canal.
-    Usa desvio POPULACIONAL (ddof=0), igual ao StandardScaler do unified_schema.py.
-    Deve receber o canal inteiro (treino + val + teste), porque o scaler original
-    foi ajustado antes do split temporal.
+    Usa desvio POPULACIONAL (ddof=0), igual ao StandardScaler do sklearn.
+    Deve receber SÓ o treino: o unified_schema.py ajusta estas estatísticas no treino e as
+    grava em data/processed/unified/feature_stats.json. (Checkpoints antigos, treinados
+    antes dessa mudança, usavam treino+val+teste: veja --legacy-stats no export.)
     """
     stats = {}
     for channel, grp in df.groupby("channel"):
@@ -86,7 +87,8 @@ def compute_features(df: pd.DataFrame, stats: dict) -> pd.DataFrame:
     return out[FEATURE_COLUMNS]
 
 
-def save_stats(stats: dict, path: Path) -> None:
+def save_stats(stats: dict, path: Path,
+               note: str = "mean/std populacional (ddof=0) por canal, ajustados só no treino") -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
@@ -94,7 +96,7 @@ def save_stats(stats: dict, path: Path) -> None:
             {
                 "amount_stats": stats,
                 "amount_bin_edges": [0, 50, 200, 1000, 5000, "inf"],
-                "note": "mean/std populacional (ddof=0) por canal, ajustados em treino+val+teste",
+                "note": note,
             },
             f, indent=2, ensure_ascii=False,
         )

@@ -14,7 +14,7 @@ Este projeto dá a cada transação financeira uma nota de suspeita, de 0 a 1, e
 - [Como interpretar o resultado](#como-interpretar-o-resultado)
 - [Conceitos em linguagem simples](#conceitos-em-linguagem-simples)
 - [Limitações](#limitações)
-- [Guia de uso e demonstração](docs/GUIA_DE_USO_E_DEMO.md)
+- [Testes](#testes)
 
 ## Como funciona
 
@@ -32,7 +32,7 @@ transação atual + 48 anteriores do mesmo canal
       score de 0 a 1  ->  score >= limiar (0.6615)?  ->  alerta: sim / não
 ```
 
-1. **Dados.** Quatro fontes de transações são unificadas em um formato único e divididas por ordem de tempo em treino (70%), validação (15%) e teste (15%).
+1. **Dados.** Quatro fontes de transações são unificadas em um formato único e divididas por ordem de tempo em treino (70%), validação (15%) e teste (15%). A média e o desvio usados no z-score do valor vêm só do treino.
 2. **Características.** Cada transação vira 8 números: o valor em três formas e a hora e o dia da semana em forma de círculo (seno e cosseno).
 3. **Modelo.** Um Temporal Fusion Transformer lê a janela de 49 transações e produz o score da última.
 4. **Limiar.** O limiar de 0.6615 foi escolhido na validação, no ponto que melhor equilibra acertos e alarmes falsos, e depois aplicado no teste sem ajustes.
@@ -51,6 +51,8 @@ Comparação no conjunto de teste temporal (24 mil transações, cerca de 11,7% 
 | **TFT, versão final** | **0.9039** | **0.6552** |
 
 O XGBoost usa apenas as características de cada transação, sem histórico, e chega perto do TFT. O ganho do TFT existe, mas é pequeno, e ainda não foi isolado para dizer quanto vem do histórico.
+
+> **Atenção: números do protocolo anterior.** As tabelas acima vêm da versão anterior do código. Nela, o XGBoost não recebia o canal, era treinado em treino+validação e tinha o limiar escolhido no teste. Além disso, o z-score do valor usava treino+val+teste, e a avaliação do TFT deixava de fora as primeiras 24 transações de cada canal e contava a última 25 vezes. A versão atual corrige tudo isso, e os números precisam ser refeitos com `baselines.py`, `tft_model_v3.py` e `ablation_history.py` (veja [Como usar](#como-usar)).
 
 Desempenho do TFT final com o limiar 0.6615, no teste:
 
@@ -93,11 +95,13 @@ Características calculadas para cada transação:
 ```
 src/
   data/
-    unified_schema.py            une as quatro fontes e faz a divisão por tempo
+    unified_schema.py            une as quatro fontes, faz a divisão por tempo e o z-score (fit no treino)
   models/
-    tft_model_v3.py              treino e avaliação do TFT final
+    tft_model_v3.py              treino e avaliação do TFT (métricas gerais, por canal e por fonte)
     tft_losses.py                função de perda com peso maior para fraude
-    tft_features.py              cálculo das características a partir de dados brutos
+    tft_features.py              cálculo das características a partir de dados brutos (usado também pelo serviço)
+    baselines.py                 modelos de comparação, com o mesmo protocolo do TFT
+    ablation_history.py          avalia o TFT com o histórico verdadeiro e com histórico embaralhado
     export_service_artifacts.py  gera os arquivos que a API precisa
     tft_predictor.py             núcleo de inferência usado pela API
     verify_predictor.py          confere que a API reproduz a avaliação
@@ -105,26 +109,27 @@ src/
     app.py                       API FastAPI
     example_request.py           exemplo de chamada com uma transação real
     demo_scenarios.py            gera cenários de demonstração
-  dashboard/
-    app.py                       dashboard de comparação dos modelos
-docs/
-  GUIA_DE_USO_E_DEMO.md          guia da interface e roteiro de demonstração
-results/                         checkpoints, métricas e artefatos do serviço
+scripts/
+  analisar_temporal.py           resumo dos splits por canal e por fonte
+tests/                           testes (pytest), com dados sintéticos
+legacy/                          código das etapas anteriores, só para consulta
+results/                         checkpoints, métricas e artefatos do serviço (fora do git)
 ```
 
 ## Instalação
 
-Requer Python 3.12.
+Requer Python 3.12. Tudo roda em CPU.
 
 ```
 python -m venv venv
 venv\Scripts\activate                      # Windows
 # source venv/bin/activate                 # Linux ou macOS
 
-pip install torch lightning "pytorch-forecasting==1.8.0" pandas scikit-learn xgboost fastapi uvicorn
+pip install -r requirements.txt            # ou requirements-lock.txt, com as versões exatas testadas
+pip install -r requirements-dev.txt        # opcional: pytest e httpx, para os testes
 ```
 
-O `xgboost` é usado apenas nos modelos de comparação. O treino roda em CPU; uma época leva cerca de 18 minutos no hardware usado no projeto.
+O `pytorch-forecasting` fica fixo em 1.8.0 e o Lightning na série 2.4–2.6, porque o checkpoint e o `dataset_params.pkl` guardam objetos dessas bibliotecas e só carregam com versões compatíveis com as do treino.
 
 ## Como usar
 
@@ -134,17 +139,46 @@ Execute os comandos a partir da raiz do projeto.
 
 ```
 python src/data/unified_schema.py
+python src/data/unified_schema.py --sampling block     # alternativa: blocos contínuos de tempo
 ```
 
-Gera `data/processed/unified/train_unified.csv`, `val_unified.csv` e `test_unified.csv`.
+Gera `data/processed/unified/train_unified.csv`, `val_unified.csv`, `test_unified.csv` e `feature_stats.json` (média e desvio do valor por canal, calculados só no treino).
+
+`--sampling rows` (padrão) repete a amostragem original: guarda as fraudes de cada fonte e sorteia transações normais até o limite. Isso infla a taxa de fraude, mas deixa as fraudes vizinhas na sequência do canal, e o histórico passa a mostrar rajadas de fraude que não existiriam com a densidade real. `--sampling block` pega um trecho contínuo de cada fonte e mantém a taxa e a densidade reais. Com a taxa real, bem menor, reveja `--pos-weight` no treino.
 
 **2. Treinar o modelo**
 
 ```
-python src/models/tft_model_v3.py
+python src/models/tft_model_v3.py --limit-train-batches 0.3
+python src/models/tft_model_v3.py --seeds 42 43 44 --limit-train-batches 0.3
 ```
 
-Salva o melhor checkpoint em `results/tft_checkpoints_v3/` e as métricas em `results/run3/tft_v3_metrics.json`. A opção `--max-epochs N` limita o número de épocas.
+Salva o melhor checkpoint em `results/tft_checkpoints_v3/` e, em `results/run3/`, as métricas (gerais, por canal e por fonte), os scores de validação e teste e as estatísticas de z-score usadas.
+
+Opções principais:
+
+| Opção | Padrão | Para que serve |
+|---|---|---|
+| `--hidden-size`, `--attention-heads`, `--hidden-continuous-size` | 64, 2, 16 | tamanho do modelo. O Run 3 publicado usou 128, 4 e 32 (~4x mais parâmetros, ~2x mais lento em CPU) |
+| `--encoder-length` | 48 | tamanho do histórico. Com 24, o passo de treino fica cerca de 2x mais rápido. A API passa a exigir metade desse valor |
+| `--limit-train-batches` | 1.0 | fração dos lotes por época. As janelas se sobrepõem, então 0.3 perde pouco e corta o tempo da época |
+| `--monitor` | val_pr_auc | métrica do early stopping e do checkpoint (`val_loss` reproduz o critério antigo) |
+| `--patience` | 5 | épocas sem melhora até parar |
+| `--seeds` | 42 | várias sementes: o JSON traz média e desvio no teste, e o checkpoint servido é o de melhor PR-AUC na validação |
+| `--threads` | automático | `torch.set_num_threads`. Num CPU de 2 núcleos e 4 threads, compare 2 e 4 |
+| `--max-epochs` | 50 | limite de épocas |
+| `--eval-only <ckpt>` | | só avalia um checkpoint existente |
+
+**Comparar com os modelos de referência e medir o papel do histórico**
+
+```
+python src/models/baselines.py
+python src/models/ablation_history.py
+```
+
+`baselines.py` treina todos os modelos só no treino e escolhe o limiar na validação, como o TFT. Entre eles estão o XGBoost com canal (`xgb_tx_channel`) e o XGBoost com canal e resumo das 48 transações anteriores do canal (`xgb_tx_channel_window`). Se o segundo chegar perto do TFT, o ganho vem do histórico e não da arquitetura.
+
+`ablation_history.py` pontua o teste com o histórico verdadeiro e com o histórico de outra transação do mesmo canal. A queda de PR-AUC mostra o quanto o modelo depende do histórico.
 
 **3. Gerar os arquivos da API**
 
@@ -152,7 +186,9 @@ Salva o melhor checkpoint em `results/tft_checkpoints_v3/` e as métricas em `re
 python src/models/export_service_artifacts.py
 ```
 
-Valida que as características são recalculadas exatamente como no treino e grava, em `results/run3/service/`, o checkpoint, os parâmetros do dataset, as estatísticas por canal e o limiar.
+Valida que as características são recalculadas exatamente como no treino e grava, em `results/run3/service/`, o checkpoint, os parâmetros do dataset, as estatísticas por canal e o limiar. O tamanho do histórico vem do próprio checkpoint.
+
+Checkpoints treinados antes desta versão usavam z-score com treino+val+teste. Para exportá-los, use `--legacy-stats` com os CSVs gerados naquela época.
 
 **4. Conferir o serviço**
 
@@ -160,7 +196,7 @@ Valida que as características são recalculadas exatamente como no treino e gra
 python src/models/verify_predictor.py
 ```
 
-Compara o score da API com o da avaliação em transações reais do teste. O esperado é a mensagem de que o serviço reproduz a avaliação.
+Compara o score da API com o da avaliação em transações reais do teste, usando `results/run3/test_index.csv` para achar cada transação. O esperado é a mensagem de que o serviço reproduz a avaliação.
 
 **5. Subir a API**
 
@@ -190,7 +226,7 @@ O primeiro usa a primeira fraude real do canal no teste. O segundo monta cenári
 
 **Pedido para `/predict`**
 
-O `history` tem de 24 a 48 transações anteriores do mesmo canal, da mais antiga para a mais recente. Se vier mais que 48, as 48 mais recentes são usadas. O histórico não precisa de rótulo de fraude.
+O `history` tem de 24 a 48 transações anteriores do mesmo canal (com a janela padrão; o `/health` mostra os limites do modelo carregado), da mais antiga para a mais recente. Se vier mais que o máximo, as mais recentes são usadas. O histórico não precisa de rótulo de fraude.
 
 ```json
 {
@@ -252,11 +288,22 @@ Baixar o limiar detecta mais fraudes e gera mais alarmes falsos; subir faz o con
 
 **Seno e cosseno para hora e dia.** A hora 23 e a hora 0 estão a uma hora de distância, mas, como números, parecem estar a 23 de distância. Para o modelo entender que o relógio é um círculo, cada hora vira um ponto nele, representado por dois números (seno e cosseno). Assim 23h e 0h ficam vizinhas (distância 0,26) e 0h e 12h ficam opostas (distância 2,0). Os dois números são necessários porque, sozinho, o seno dá o mesmo valor para duas horas diferentes (por exemplo, 3h e 9h).
 
+## Testes
+
+```
+pytest                 # tudo, ~20 s em CPU
+pytest -m "not slow"   # sem o teste de ponta a ponta
+```
+
+Os testes geram dados brutos sintéticos no formato das quatro fontes. Eles cobrem o split sem sobreposição, o z-score só no treino, a reprodução das features pelo serviço, o loader do PIX e o contrato da API. O teste de ponta a ponta treina um TFT minúsculo, exporta, confere que o serviço reproduz a avaliação e roda a ablação e os baselines.
+
 ## Limitações
 
 - As fontes de dados são misturadas e amostradas, e a taxa de fraude é inflada. Com 1% de fraude real, a mesma capacidade de detecção resultaria em uma precisão da ordem de 5%, uma estimativa de ordem de grandeza.
 - O histórico de 48 transações é do canal inteiro, não de um cliente. O modelo não conhece o comportamento individual de quem comprou.
 - O modelo só vê valor, hora e dia da semana. Fraudes com valor e horário comuns são difíceis de separar de compras normais.
+- Em duas fontes, a hora não é a do relógio: no Kaggle Credit Card e no IEEE-CIS, o tempo é contado a partir de uma referência desconhecida. No Kaggle, que cobre dois dias, `day_of_week` só vale 0 ou 1, e `is_weekend` é sempre 0.
+- O canal `credit_card` junta o Kaggle (2013) e o Sparkov (2019–2020). Pela divisão por tempo, todo o Kaggle cai no treino e a validação e o teste desse canal são só Sparkov. As métricas por fonte, no JSON do treino, mostram isso.
 - O score não é uma probabilidade calibrada.
-- Os resultados vêm de uma única execução de treino.
+- Os resultados publicados vêm de uma única execução de treino; use `--seeds` para medir a variação.
 - A taxa de fraude varia entre treino (14,1%), validação (6,8%) e teste (11,7%), efeito de dividir os dados por tempo.

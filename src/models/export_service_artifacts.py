@@ -11,7 +11,9 @@ O que faz:
   1. Valida que tft_features.py reproduz, a partir de amount/hour/day_of_week/channel,
      as mesmas colunas que o treino usou (amount_log, amount_zscore, amount_bin, hour_*, dow_*,
      is_weekend). Se a diferença passar de 1e-6, para.
-  2. Calcula média/desvio do valor por canal (o scaler do unified_schema.py não foi salvo).
+  2. Usa a média/desvio do valor por canal gravados pelo treino (results/run3/feature_stats.json,
+     ajustados só no treino). Para checkpoints antigos, treinados quando o z-score usava
+     treino+val+teste, passe --legacy-stats (e use os CSVs daquela época).
   3. Confere que o checkpoint é compatível com o dataset (mesmas variáveis).
   4. Salva os parâmetros do TimeSeriesDataSet (scalers, encoders, lista de features).
   5. Copia o checkpoint e grava o threshold e a configuração do serviço.
@@ -72,15 +74,16 @@ def main():
                              "(default: o registrado em results/run3/tft_v3_metrics.json)")
     parser.add_argument("--threshold", type=float, default=None,
                         help="Threshold a gravar (default: max-F1 do val registrado no JSON de métricas)")
+    parser.add_argument("--legacy-stats", action="store_true",
+                        help="recalcula média/desvio com treino+val+teste, como antes desta revisão "
+                             "(só para checkpoints antigos)")
     args = parser.parse_args()
 
     # Imports pesados aqui dentro, para validate_features poder ser testada sem torch.
     from tft_losses import WeightedBCELoss  # noqa: F401  (registra a classe da loss para o load)
     from pytorch_forecasting import TemporalFusionTransformer, TimeSeriesDataSet
-    from tft_model_v3 import (
-        CKPT_PATH, KNOWN_REALS, MAX_ENCODER_LENGTH, RESULTS_PATH,
-        load_splits, make_dataset,
-    )
+    from tft_features import load_stats
+    from tft_model_v3 import CKPT_PATH, KNOWN_REALS, RESULTS_PATH, load_splits, make_dataset
 
     out_dir = RESULTS_PATH / "service"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -114,23 +117,39 @@ def main():
     print(f"\n  Checkpoint: {ckpt_name}")
     print(f"  Threshold:  {threshold:.4f}")
 
+    model = TemporalFusionTransformer.load_from_checkpoint(str(ckpt_path), map_location="cpu")
+    encoder_length = int(model.hparams["dataset_parameters"]["max_encoder_length"])
+    print(f"  Janela do checkpoint: {encoder_length} (mínimo aceito na API: {encoder_length // 2})")
+
     # ── Dados e features ────────────────────────────────────────────────────
     print("\n[1/4] Carregando dados...")
-    train_df, val_df, test_df = load_splits()
+    train_df, val_df, test_df = load_splits(encoder_length=encoder_length)
     all_df = pd.concat([train_df, val_df, test_df], ignore_index=True)
 
     print("\n[2/4] Estatísticas por canal e validação das features...")
-    stats = fit_amount_stats(all_df)
+    stats_path = RESULTS_PATH / "feature_stats.json"
+    if args.legacy_stats:
+        stats = fit_amount_stats(all_df)
+        print("  --legacy-stats: média/desvio recalculados com treino+val+teste")
+    elif stats_path.exists():
+        stats = load_stats(stats_path)
+        print(f"  Estatísticas do treino: {stats_path}")
+    else:
+        raise SystemExit(
+            f"Não achei {stats_path}. Ele é gravado pelo tft_model_v3.py ao fim do treino.\n"
+            "Se este checkpoint é anterior a essa mudança, use --legacy-stats.")
     for ch, s in stats.items():
         print(f"    {ch:<12} mean={s['mean']:.4f}  std={s['std']:.4f}  n={s['n']:,}")
     validate_features(all_df, stats)
-    save_stats(stats, out_dir / "feature_stats.json")
+    save_stats(stats, out_dir / "feature_stats.json",
+               note=("mean/std populacional (ddof=0) por canal, ajustados em treino+val+teste (legado)"
+                     if args.legacy_stats else
+                     "mean/std populacional (ddof=0) por canal, ajustados só no treino"))
 
     # ── Dataset e modelo ────────────────────────────────────────────────────
     print("\n[3/4] Dataset, checkpoint e parâmetros...")
-    training, _ = make_dataset(train_df, val_df)
+    training, _ = make_dataset(train_df, encoder_length=encoder_length)
 
-    model = TemporalFusionTransformer.load_from_checkpoint(str(ckpt_path))
     model_reals = set(model.hparams.get("x_reals", []))
     model_cats = set(model.hparams.get("x_categoricals", []))
     if model_reals != set(training.reals) or model_cats != set(training.categoricals):
@@ -166,8 +185,8 @@ def main():
         "checkpoint": ckpt_name,
         "threshold": round(threshold, 4),
         "threshold_rule": "max-F1 escolhido no conjunto de validação",
-        "max_encoder_length": MAX_ENCODER_LENGTH,
-        "min_encoder_length": MAX_ENCODER_LENGTH // 2,
+        "max_encoder_length": encoder_length,
+        "min_encoder_length": encoder_length // 2,
         "max_prediction_length": 1,
         "channels": sorted(stats),
         "known_reals": KNOWN_REALS,
