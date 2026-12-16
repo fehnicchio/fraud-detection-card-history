@@ -152,6 +152,25 @@ Com o histórico embaralhado, a GRU cai de 0.988 para 0.222.
 
 Com o histórico embaralhado, a GRU fica em 0.424, praticamente igual.
 
+## v3 — Serviço com histórico por cartão e decisão por custo
+
+Serviço de detecção que recebe uma transação por vez, guarda o histórico de cada cartão (SQLite), calcula as features com o mesmo código do treino e devolve a probabilidade calibrada, a decisão e os motivos do alerta. Modelo: o XGBoost com conteúdo recente da v2, no Sparkov. Detalhes em [docs/V3.md](docs/V3.md).
+
+A decisão usa o custo esperado: alerta quando `p × valor ≥ (1 − p) × custo de um alerta falso`. Com isso, o limiar depende do valor. Com o custo de alerta falso igual a 10, uma compra de 1.000 é alertada a partir de 1% de probabilidade, e uma de 5 só a partir de 67%.
+
+Teste (277.859 transações, 924 fraudes, custo de alerta falso = 10):
+
+| Política | Custo total | Valor fraudado pego | Alertas | Alertas falsos | Fraudes pegas |
+|---|---|---|---|---|---|
+| Sem modelo | 483.346 | 0% | 0 | 0 | 0 |
+| Limiar fixo (max-F1) | 11.935 | 97,6% | 895 | 18 | 877 |
+| Decisão por custo | 4.122 | 99,6% | 1.092 | 197 | 895 |
+
+Com o mesmo modelo, a decisão por custo reduz o prejuízo em 65% em relação ao limiar fixo. Ela aceita mais alertas falsos (0,07% das transações legítimas) para não deixar passar fraudes caras. No replay de 2.000 transações pelo caminho do serviço, a nota foi idêntica à da avaliação em lote, com 92 ms por transação em CPU.
+
+Limitações: o Sparkov é sintético, então os números absolutos não se transferem para dados reais. O tempo por transação cresce com o histórico do cartão, porque o serviço refaz as features a cada chamada. Em produção, o caminho seria manter agregados incrementais.
+
+
 **Conclusões**
 
 1. **O histórico do cliente importa quando a fraude aparece como comportamento.** No Sparkov, as fraudes vêm em rajadas no mesmo cartão. Ver as últimas transações levou a PR-AUC de 0.85 para 0.99.
