@@ -76,8 +76,11 @@ def test_api_v3(v3_project, monkeypatch):
           "dob": "1985-03-01"}
     with TestClient(app_v3.app) as c:
         assert c.get("/v3/health").json()["status"] == "ok"
-        r = c.post("/v3/transactions", json=tx)
+        r = c.post("/v3/transactions", json=tx, params={"motivos": "sempre"})
         assert r.status_code == 200, r.text
+        assert r.json()["motivos"]                                             # motivos pedidos
+        assert c.post("/v3/transactions", json={**tx, "tx_id": "x0"},
+                      params={"motivos": "talvez", "dry_run": True}).status_code == 422
         d = r.json()
         assert d["gravada"] and d["transacoes_anteriores"] == 0
         assert 0 <= d["probabilidade_fraude"] <= 1
@@ -89,6 +92,7 @@ def test_api_v3(v3_project, monkeypatch):
                "category": "categoria_nunca_vista"}
         d2 = c.post("/v3/transactions", json=tx2, params={"dry_run": True}).json()
         assert d2["transacoes_anteriores"] == 1 and not d2["gravada"]
+        assert d2["alerta"] or d2["motivos"] == []                             # sem alerta, sem motivos
         assert c.get("/v3/health").json()["historico"]["transacoes"] == 1      # dry_run não gravou
 
         assert c.post("/v3/transactions/t1/label", json={"is_fraud": True}).status_code == 200

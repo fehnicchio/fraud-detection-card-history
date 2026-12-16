@@ -2,8 +2,15 @@
 app_v3.py — API de detecção de fraude com histórico por cartão (v3).
 
 Diferente da v1, quem chama envia UMA transação por vez; o serviço guarda o histórico de cada
-cartão (SQLite), calcula as features com o mesmo código do treino, devolve a probabilidade
-calibrada, a decisão por custo esperado e os motivos.
+cartão (SQLite), calcula as features, devolve a probabilidade calibrada, a decisão por custo
+esperado e os motivos.
+
+Dois caminhos para as features (FRAUD_V3_MODE):
+  incremental (padrão)  usa o estado salvo do cartão (incremental.py): não relê o histórico,
+                        o tempo não cresce com o número de transações do cartão
+  completo              refaz as features sobre o histórico inteiro (o caminho da v3.0)
+Uma transação ATRASADA (horário anterior ao da última do cartão) sempre vai pelo caminho
+completo, e o estado do cartão é reconstruído em seguida.
 
 Subir (a partir da RAIZ, depois do train_v3.py):
     uvicorn app_v3:app --app-dir src/v3 --port 8001
@@ -14,7 +21,8 @@ Endpoints:
     POST /v3/transactions/{tx_id}/label   retorno do chargeback: {"is_fraud": true}
 
 Variáveis de ambiente: FRAUD_V3_ARTIFACTS (padrão results/v3/sparkov),
-                       FRAUD_V3_DB (padrão results/v3/history.db)
+                       FRAUD_V3_DB (padrão results/v3/history.db),
+                       FRAUD_V3_MODE (incremental | completo)
 """
 
 import os
@@ -34,6 +42,7 @@ from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
 
 import common  # noqa: E402
+import incremental  # noqa: E402
 from scorer import Scorer  # noqa: E402
 from store import HistoryStore  # noqa: E402
 
@@ -45,6 +54,9 @@ LOCK = threading.Lock()   # pontuar + gravar é atômico (duas transações do m
 async def lifespan(app: FastAPI):
     STATE["scorer"] = Scorer(Path(os.environ.get("FRAUD_V3_ARTIFACTS", common.ARTIFACTS)))
     STATE["store"] = HistoryStore(Path(os.environ.get("FRAUD_V3_DB", "results/v3/history.db")))
+    STATE["mode"] = os.environ.get("FRAUD_V3_MODE", "incremental")
+    if STATE["mode"] not in ("incremental", "completo"):
+        raise ValueError(f"FRAUD_V3_MODE inválido: {STATE['mode']}")
     yield
     STATE["store"].close()
 
@@ -82,6 +94,7 @@ class Decision(BaseModel):
     custo_esperado_se_alertar: float
     motivos: List[Reason]
     transacoes_anteriores: int
+    caminho: str
     gravada: bool
     modelo: str
     tempo_ms: float
@@ -103,23 +116,53 @@ def health():
     cfg = STATE["scorer"].config
     return {"status": "ok", "modelo": cfg["model"], "versao": cfg["version"],
             "custo_alerta_falso": cfg["fp_cost"], "treinado_ate": cfg["trained_until"],
+            "caminho_das_features": STATE["mode"],
             "historico": STATE["store"].stats()}
 
 
 @app.post("/v3/transactions", response_model=Decision)
-def score_transaction(tx: TransactionIn, dry_run: bool = Query(False, description="só pontua, não grava")):
+def score_transaction(tx: TransactionIn, dry_run: bool = Query(False, description="só pontua, não grava"),
+                      motivos: str = Query("alerta", pattern="^(alerta|sempre)$",
+                                           description="alerta: motivos só quando há alerta (mais rápido); "
+                                                       "sempre: em toda transação")):
     t0 = time.perf_counter()
     rec = _as_record(tx)
     store, scorer = STATE["store"], STATE["scorer"]
     with LOCK:
         if store.exists(rec["tx_id"]):
             raise HTTPException(status_code=409, detail=f"tx_id já processado: {rec['tx_id']}")
-        result = scorer.score(rec, store.history(rec["card_id"], rec["timestamp"]))
+        result, path, new_state = _score(rec, store, scorer, motivos)
         if not dry_run:
-            store.insert(rec, score=result["probabilidade_fraude"], alert=result["alerta"])
-    return Decision(tx_id=rec["tx_id"], gravada=not dry_run,
+            if new_state is not None:
+                store.insert_with_state(rec, new_state, score=result["probabilidade_fraude"],
+                                        alert=result["alerta"])
+            else:   # caminho completo: grava e reconstrói o estado com o histórico em ordem
+                store.insert(rec, score=result["probabilidade_fraude"], alert=result["alerta"])
+                if STATE["mode"] == "incremental":
+                    store.put_state(rec["card_id"],
+                                    incremental.state_from_history(store.history(rec["card_id"])))
+                else:   # no modo completo o estado não é mantido: invalida para não ficar velho
+                    store.delete_state(rec["card_id"])
+    return Decision(tx_id=rec["tx_id"], gravada=not dry_run, caminho=path,
                     modelo=scorer.config["version"], tempo_ms=round((time.perf_counter() - t0) * 1000, 1),
                     **{k: v for k, v in result.items() if k in Decision.model_fields})
+
+
+def _score(rec: dict, store: HistoryStore, scorer: Scorer, motivos: str = "alerta"):
+    """(resultado, caminho usado, novo estado do cartão ou None se foi pelo caminho completo)."""
+    if STATE["mode"] == "completo":
+        return scorer.score(rec, store.history(rec["card_id"], rec["timestamp"]), motivos), "completo", None
+    state = store.get_state(rec["card_id"])
+    if state is None:
+        hist = store.history(rec["card_id"])
+        # cartão sem estado: novo (estado vazio) ou com histórico carregado em lote (reconstrói)
+        state = incremental.state_from_history(hist) if len(hist) else incremental.empty_state()
+    t = incremental._seconds(incremental._parse(rec["timestamp"]))
+    if state["t_last"] is not None and t < state["t_last"]:
+        result = scorer.score(rec, store.history(rec["card_id"], rec["timestamp"]), motivos)
+        return result, "completo (transação atrasada)", None
+    feats = incremental.features(state, rec, scorer.maps)
+    return scorer.score_values(rec, feats, motivos), "incremental", incremental.update(state, rec, feats)
 
 
 @app.post("/v3/transactions/{tx_id}/label")

@@ -1,12 +1,13 @@
 """
 store.py — Histórico de transações por cartão em SQLite (vem com o Python, sem dependência).
 
-Guarda o histórico inteiro de cada cartão, porque parte das features usa todo o passado
-(média e máximo anteriores, categoria e comerciante novos). Em produção, o caminho natural é
-manter agregados incrementais por cartão e só as últimas transações; aqui o histórico completo
-garante que o serviço calcula exatamente as mesmas features do treino.
+Duas tabelas:
+  transactions  todas as transações (auditoria, retorno de chargeback, retreino e reconstrução)
+  card_state    o estado incremental de cada cartão (incremental.py), usado para pontuar sem
+                reler o histórico; gravado na mesma transação do banco que a transação nova.
 """
 
+import json
 import sqlite3
 import threading
 from pathlib import Path
@@ -37,6 +38,11 @@ CREATE TABLE IF NOT EXISTS transactions (
     created_at     TEXT DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS ix_card_time ON transactions (card_id, timestamp, seq);
+CREATE TABLE IF NOT EXISTS card_state (
+    card_id    TEXT PRIMARY KEY,
+    state      TEXT NOT NULL,                            -- JSON (ver incremental.py)
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 
@@ -52,7 +58,7 @@ class HistoryStore:
     def close(self):
         self._conn.close()
 
-    def history(self, card_id: str, until: str) -> pd.DataFrame:
+    def history(self, card_id: str, until: str = "9999-12-31 23:59:59") -> pd.DataFrame:
         """Transações do cartão com timestamp <= `until`, da mais antiga para a mais recente."""
         with self._lock:
             return pd.read_sql_query(
@@ -72,6 +78,41 @@ class HistoryStore:
                 f"VALUES ({', '.join('?' * (len(COLUMNS) + 2))})",
                 [tx[c] for c in COLUMNS] + [score, None if alert is None else int(alert)])
 
+    def get_state(self, card_id: str):
+        """Estado incremental do cartão (dict) ou None se o cartão não tem estado salvo."""
+        with self._lock:
+            row = self._conn.execute("SELECT state FROM card_state WHERE card_id = ?",
+                                     (card_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def insert_with_state(self, tx: dict, state: dict, score: float = None, alert: bool = None) -> None:
+        """Grava a transação e o novo estado do cartão na MESMA transação do banco."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                f"INSERT INTO transactions ({', '.join(COLUMNS)}, score, alert) "
+                f"VALUES ({', '.join('?' * (len(COLUMNS) + 2))})",
+                [tx[c] for c in COLUMNS] + [score, None if alert is None else int(alert)])
+            self._put_state(tx["card_id"], state)
+
+    def put_state(self, card_id: str, state: dict) -> None:
+        with self._lock, self._conn:
+            self._put_state(card_id, state)
+
+    def _put_state(self, card_id: str, state: dict) -> None:
+        self._conn.execute(
+            "INSERT INTO card_state (card_id, state, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) "
+            "ON CONFLICT(card_id) DO UPDATE SET state = excluded.state, updated_at = CURRENT_TIMESTAMP",
+            (card_id, json.dumps({k: v for k, v in state.items() if not k.startswith("_")})))
+
+    def delete_state(self, card_id: str) -> None:
+        """Invalida o estado (ex.: transação gravada pelo caminho completo); será reconstruído."""
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM card_state WHERE card_id = ?", (card_id,))
+
+    def cards(self) -> list:
+        with self._lock:
+            return [r[0] for r in self._conn.execute("SELECT DISTINCT card_id FROM transactions")]
+
     def insert_many(self, df: pd.DataFrame) -> None:
         """Carga inicial de histórico (sem nota)."""
         with self._lock, self._conn:
@@ -89,4 +130,5 @@ class HistoryStore:
         with self._lock:
             n, cards, labeled = self._conn.execute(
                 "SELECT COUNT(*), COUNT(DISTINCT card_id), COUNT(fraud_confirmed) FROM transactions").fetchone()
-        return {"transacoes": n, "cartoes": cards, "com_retorno": labeled}
+            states = self._conn.execute("SELECT COUNT(*) FROM card_state").fetchone()[0]
+        return {"transacoes": n, "cartoes": cards, "cartoes_com_estado": states, "com_retorno": labeled}

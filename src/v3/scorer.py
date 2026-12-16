@@ -56,21 +56,36 @@ class Scorer:
             return out
         return out, self.booster.predict(dm, pred_contribs=True, iteration_range=self.iteration_range)
 
-    def score(self, tx: dict, history: pd.DataFrame) -> dict:
+    def score(self, tx: dict, history: pd.DataFrame, reasons: str = "alerta") -> dict:
+        """Caminho completo: refaz as features sobre o histórico inteiro do cartão."""
         row = self.features(tx, history)
-        X = row[self.columns].to_numpy(dtype=np.float32)[None, :]
-        raw, contribs = self.raw_scores(X, contribs=True)
+        return self.score_values(tx, {c: float(row[c]) for c in self.columns + ["n_prev"]}, reasons)
+
+    def score_values(self, tx: dict, values: dict, reasons: str = "alerta") -> dict:
+        """
+        Nota, decisão e motivos a partir das features já calculadas (qualquer caminho).
+
+        reasons: "alerta" (padrão) calcula os motivos só quando há alerta; "sempre" calcula em
+        todas. Os motivos usam pred_contribs (TreeSHAP), que custa várias vezes a nota.
+        """
+        X = np.array([[values[c] for c in self.columns]], dtype=np.float32)
+        raw = self.raw_scores(X)
         prob = float(common.calibrate(raw[0], self.cal_x, self.cal_y))
         thr = float(common.alert_threshold(tx["amount"], self.fp_cost))
-        values = {c: float(row[c]) for c in self.columns}
-        values["_cat"] = tx["category"]
+        alert = prob >= thr
+        motivos = []
+        if reasons == "sempre" or (reasons == "alerta" and alert):
+            _, contribs = self.raw_scores(X, contribs=True)
+            named = {c: float(values[c]) for c in self.columns}
+            named["_cat"] = tx["category"]
+            motivos = common.reasons(contribs[0, :-1], self.columns, named)
         return {
             "score_bruto": float(raw[0]),
             "probabilidade_fraude": round(prob, 6),
             "limiar_para_este_valor": round(thr, 6),
-            "alerta": prob >= thr,
+            "alerta": alert,
             "perda_esperada_se_aprovar": round(prob * float(tx["amount"]), 2),
             "custo_esperado_se_alertar": round((1 - prob) * self.fp_cost, 2),
-            "motivos": common.reasons(contribs[0, :-1], self.columns, values),
-            "transacoes_anteriores": int(row["n_prev"]),
+            "motivos": motivos,
+            "transacoes_anteriores": int(values["n_prev"]),
         }
