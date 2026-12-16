@@ -31,7 +31,7 @@ def trained_project(raw_project, monkeypatch):
 
 
 def test_treino_avalia_cada_transacao_uma_vez(trained_project):
-    m = json.loads((trained_project / "results/run3/tft_v3_metrics.json").read_text())
+    m = json.loads((trained_project / "results/run3/tft_v3_metrics.json").read_text(encoding="utf-8"))
     test = pd.read_csv(trained_project / "data/processed/unified/test_unified.csv")
     idx = pd.read_csv(trained_project / "results/run3/test_index.csv")
     proba = np.load(trained_project / "results/run3/test_proba.npy")
@@ -51,7 +51,7 @@ def test_export_e_servico_reproduzem_a_avaliacao(trained_project, monkeypatch, c
 
     monkeypatch.setattr(sys, "argv", ["export"])
     export_service_artifacts.main()
-    cfg = json.loads((trained_project / "results/run3/service/service_config.json").read_text())
+    cfg = json.loads((trained_project / "results/run3/service/service_config.json").read_text(encoding="utf-8"))
     assert cfg["max_encoder_length"] == WINDOW and cfg["min_encoder_length"] == WINDOW // 2
 
     monkeypatch.setattr(sys, "argv", ["verify", "--n", "8"])
@@ -63,7 +63,7 @@ def test_ablacao_do_historico(trained_project, capsys):
     import ablation_history
 
     ablation_history.main(["--repeats", "2", "--batch-size", "64"])
-    out = json.loads((trained_project / "results/run3/ablation_history.json").read_text())
+    out = json.loads((trained_project / "results/run3/ablation_history.json").read_text(encoding="utf-8"))
     assert len(out["shuffled"]) == 2 and 0 <= out["original"]["pr_auc"] <= 1
 
 
@@ -71,7 +71,7 @@ def test_baselines_mesmo_protocolo(trained_project):
     import baselines
 
     baselines.main(["--window", str(WINDOW)])
-    res = json.loads((trained_project / "results/baseline_comparison.json").read_text())
+    res = json.loads((trained_project / "results/baseline_comparison.json").read_text(encoding="utf-8"))
     names = [m["model"] for m in res["models"]]
     assert names == ["dummy", "logistic", "xgb_tx", "xgb_tx_channel", "xgb_tx_channel_window"]
     test = pd.read_csv(trained_project / "data/processed/unified/test_unified.csv")

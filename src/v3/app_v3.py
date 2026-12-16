@@ -19,6 +19,8 @@ Endpoints:
     GET  /v3/health
     POST /v3/transactions              pontua e grava (use ?dry_run=true para só pontuar)
     POST /v3/transactions/{tx_id}/label   retorno do chargeback: {"is_fraud": true}
+    GET  /v3/monitor?days=7            taxa de alerta, deriva das notas (PSI) e retornos recentes
+    POST /v3/admin/reload              recarrega o modelo (depois de um retreino promovido)
 
 Variáveis de ambiente: FRAUD_V3_ARTIFACTS (padrão results/v3/sparkov),
                        FRAUD_V3_DB (padrão results/v3/history.db),
@@ -30,7 +32,7 @@ import sys
 import threading
 import time
 from contextlib import asynccontextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import List
 
@@ -43,6 +45,7 @@ from pydantic import BaseModel, Field
 
 import common  # noqa: E402
 import incremental  # noqa: E402
+import lifecycle  # noqa: E402
 from scorer import Scorer  # noqa: E402
 from store import HistoryStore  # noqa: E402
 
@@ -52,7 +55,8 @@ LOCK = threading.Lock()   # pontuar + gravar é atômico (duas transações do m
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    STATE["scorer"] = Scorer(Path(os.environ.get("FRAUD_V3_ARTIFACTS", common.ARTIFACTS)))
+    STATE["artifacts"] = Path(os.environ.get("FRAUD_V3_ARTIFACTS", common.ARTIFACTS))
+    STATE["scorer"] = Scorer(STATE["artifacts"])
     STATE["store"] = HistoryStore(Path(os.environ.get("FRAUD_V3_DB", "results/v3/history.db")))
     STATE["mode"] = os.environ.get("FRAUD_V3_MODE", "incremental")
     if STATE["mode"] not in ("incremental", "completo"):
@@ -171,3 +175,51 @@ def label_transaction(tx_id: str, label: Label):
     if not STATE["store"].set_label(tx_id, label.is_fraud):
         raise HTTPException(status_code=404, detail=f"tx_id não encontrado: {tx_id}")
     return {"tx_id": tx_id, "is_fraud": label.is_fraud}
+
+
+@app.post("/v3/admin/reload")
+def reload_model():
+    """Carrega de novo o modelo de FRAUD_V3_ARTIFACTS (por exemplo, depois do retrain_v3.py)."""
+    new = Scorer(STATE["artifacts"])
+    with LOCK:
+        old = STATE["scorer"].config["version"]
+        STATE["scorer"] = new
+    return {"versao_anterior": old, "versao_atual": new.config["version"]}
+
+
+@app.get("/v3/monitor")
+def monitor(days: float = Query(7, gt=0, description="janela, em dias, até a transação mais recente")):
+    """
+    Saúde do modelo nos últimos `days` dias (relógio = transação mais recente do banco):
+      - volume, taxa de alerta e probabilidade média;
+      - PSI das notas contra a referência do modelo atual (< 0,1 estável; > 0,25 investigar);
+      - retornos já recebidos: chargebacks e quantos deles o serviço tinha alertado.
+    Os retornos chegam com semanas de atraso, então a janela recente quase sempre tem poucos.
+    """
+    store, cfg = STATE["store"], STATE["scorer"].config
+    last = store.last_timestamp()
+    if last is None:
+        return {"status": "sem transações"}
+    since = (datetime.strptime(last, "%Y-%m-%d %H:%M:%S") - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    tx = store.transactions(since=since)
+    scored = tx[tx["score"].notna()]
+    prob = scored["score"].to_numpy(dtype=float)
+    ref = cfg.get("reference")
+    value = lifecycle.psi(ref, prob) if ref and len(prob) else None
+    fraud = tx["fraud_confirmed"] == 1
+    alerted = tx["alert"] == 1
+    status = ("sem referência" if value is None else
+              "estável" if value < 0.1 else "mudança moderada" if value < 0.25 else "mudança grande: investigar")
+    return {
+        "janela": {"de": since, "ate": last, "dias": days},
+        "modelo": cfg["version"],
+        "transacoes": int(len(tx)),
+        "pontuadas": int(len(scored)),
+        "taxa_de_alerta": round(float(alerted[tx["score"].notna()].mean()), 5) if len(scored) else None,
+        "probabilidade_media": round(float(prob.mean()), 6) if len(prob) else None,
+        "psi": None if value is None else round(value, 4),
+        "deriva": status,
+        "chargebacks_recebidos": int(fraud.sum()),
+        "chargebacks_que_foram_alertados": int((fraud & alerted).sum()),
+        "alertas": int(alerted.sum()),
+    }

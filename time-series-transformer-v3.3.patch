@@ -1,0 +1,907 @@
+diff --git a/docs/V3.md b/docs/V3.md
+index 807cd15..4a46ebc 100644
+--- a/docs/V3.md
++++ b/docs/V3.md
+@@ -41,6 +41,51 @@ Medido com dados sintéticos do tamanho do Sparkov, em 2 núcleos, com 20 cartõ
+ 
+ O tempo do caminho incremental não cresce com o histórico do cartão. Montar o estado inicial de 20 cartões a partir de ~31 mil transações levou 2,4 s.
+ 
++## Ciclo de retreino (v3.3)
++
++Um modelo de fraude envelhece: o padrão das fraudes muda, e os rótulos novos só chegam semanas depois, com os chargebacks. A v3.3 implementa o ciclo completo com regras únicas, em `src/v3/lifecycle.py`, usadas tanto pela simulação quanto pelo retreino a partir do banco.
++
++**Rótulos com atraso.** Uma transação só conta como rotulada quando tem mais de `--delay-days` (padrão 30): é fraude se houve chargeback, legítima se não houve contestação até ali. Transações mais novas não entram em treino nenhum.
++
++**Janelas de um retreino feito no instante "agora"** (todas só com transações já rotuladas):
++
++```
++… treino … | es (15 dias) | hold (15 dias) | últimos 30 dias, ainda sem rótulo | agora
++```
++
++- **es:** early stopping do XGBoost e calibração do desafiante.
++- **hold:** comparação campeão × desafiante pelo custo, numa janela que nenhum dos dois usou. O desafiante só substitui o campeão se tiver custo menor.
++
++Se o campeão usou dados que caem dentro do hold, o retreino avisa que a comparação favorece o campeão.
++
++**Monitoramento.** Cada modelo guarda a distribuição das notas que deu na janela de calibração. O `GET /v3/monitor?days=7` compara as notas recentes com essa referência pelo PSI (Population Stability Index): abaixo de 0,1 é estável, de 0,1 a 0,25 é mudança moderada, acima de 0,25 vale investigar. Ele mostra também a taxa de alerta e os chargebacks recebidos na janela, inclusive quantos tinham sido alertados. Como os retornos chegam com atraso, a janela recente quase sempre tem poucos.
++
++### Simulação: vale a pena retreinar?
++
++```bash
++python src/v3/simulate_v3.py --fast
++```
++
++O modelo entra no ar no início da validação da v2 (21/06/2020) e o tempo avança em períodos de 30 dias até o fim da base. Em cada período, as transações são decididas por custo. No fim de cada período, o desafiante é treinado e passa pelo portão. Duas estratégias saem do mesmo modelo inicial: **fixo** (nunca retreina) e **retreino** (todo mês, com o portão). Por período, a simulação mostra o custo de cada estratégia, a versão em uso, a taxa de alerta e o PSI. O resultado vai para `results/v3/sparkov/simulation.json`.
++
++O `--fast` usa learning rate 0,1 e no máximo 400 árvores. Sem ele, cada um dos ~8 treinos leva os ~3 minutos do `train_v3.py`.
++
++O Sparkov é sintético e o padrão das fraudes dele muda pouco ao longo do tempo. Por isso, a simulação mostra mais a mecânica do ciclo do que um ganho grande com o retreino.
++
++### Retreino a partir do banco do serviço
++
++```bash
++python src/v3/seed_store_v3.py --until 2021-01-01 --replace   # histórico + chargebacks no SQLite
++python src/v3/retrain_v3.py --fast                              # treina, compara e promove (ou não)
++curl -X POST http://localhost:8001/v3/admin/reload              # a API passa a usar a versão nova
++```
++
++- **`seed_store_v3.py`** carrega o Sparkov no banco do serviço: as fraudes com `fraud_confirmed = 1` e as legítimas sem retorno, como na vida real.
++- **`retrain_v3.py`** lê o banco, recalcula as features com o pipeline do treino, aplica a regra de rótulos com atraso e passa o desafiante pelo portão. Cada versão fica em `results/v3/sparkov/versions/<versão>/`, e o histórico das decisões em `versions.json`. Só a promovida é copiada para `results/v3/sparkov/`, de onde a API carrega.
++- **"Agora"** é a transação mais recente do banco, porque os dados são de 2019–2020. Use `--now` para fixar outra data.
++- **Por que carregar até 2021-01-01:** o modelo do `train_v3.py` usou dados até 03/10/2020 na validação. Carregando a base inteira, o hold do retreino cai em novembro, depois disso, e a comparação fica justa. Com o padrão do `seed_store_v3.py` (até o início do teste), o retreino avisa que a comparação favorece o campeão.
++- **Na API:** `POST /v3/admin/reload` troca o modelo sem reiniciar, e `GET /v3/monitor` mostra a saúde do modelo em uso.
++
+ ## Decisão por custo
+ 
+ Aprovar uma fraude custa o valor dela. Alertar uma transação legítima custa `fp_cost`: atrito com o cliente, atendimento, venda perdida. Com a probabilidade calibrada `p`, alertar compensa quando
+@@ -135,5 +180,5 @@ Variáveis de ambiente:
+ - **O histórico completo continua guardado,** para auditoria, retorno de chargeback, retreino e reconstrução do estado. Ele não é lido para pontuar, a não ser numa transação atrasada.
+ - **O estado assume que as transações de um cartão chegam em ordem de horário.** Uma transação atrasada custa uma reconstrução, que é proporcional ao histórico do cartão. Se isso for comum num sistema real, vale uma janela de tolerância antes de consolidar o estado.
+ - **Um processo só.** O SQLite e o lock global servem para demonstração. Com vários processos ou máquinas, o histórico iria para um Redis ou um banco, com controle de concorrência por cartão.
+-- **Treino só no período de treino,** para a avaliação ser honesta. Em produção, o modelo seria retreinado periodicamente com tudo até a data, usando os retornos do endpoint `/label`, que chegam com atraso.
+-- **A calibração vale para a taxa de fraude do período de validação.** Se a taxa mudar muito, a probabilidade deixa de estar calibrada, e a decisão por custo perde precisão. Monitorar a taxa de alertas e recalibrar resolve.
++- **Treino só no período de treino,** para a avaliação ser honesta. O retreino periódico com os retornos do `/label` está na seção "Ciclo de retreino". Ele ainda é disparado à mão, ou por um agendador (cron, Quartz), e não pela API.
++- **A calibração vale para a taxa de fraude do período em que foi feita.** Se a taxa mudar muito, a probabilidade deixa de estar calibrada, e a decisão por custo perde precisão. O `/v3/monitor` (PSI e taxa de alerta) serve para perceber isso, e o retreino recalibra.
+diff --git a/src/v3/app_v3.py b/src/v3/app_v3.py
+index 74321bf..f1243c9 100644
+--- a/src/v3/app_v3.py
++++ b/src/v3/app_v3.py
+@@ -19,6 +19,8 @@ Endpoints:
+     GET  /v3/health
+     POST /v3/transactions              pontua e grava (use ?dry_run=true para só pontuar)
+     POST /v3/transactions/{tx_id}/label   retorno do chargeback: {"is_fraud": true}
++    GET  /v3/monitor?days=7            taxa de alerta, deriva das notas (PSI) e retornos recentes
++    POST /v3/admin/reload              recarrega o modelo (depois de um retreino promovido)
+ 
+ Variáveis de ambiente: FRAUD_V3_ARTIFACTS (padrão results/v3/sparkov),
+                        FRAUD_V3_DB (padrão results/v3/history.db),
+@@ -30,7 +32,7 @@ import sys
+ import threading
+ import time
+ from contextlib import asynccontextmanager
+-from datetime import date, datetime
++from datetime import date, datetime, timedelta
+ from pathlib import Path
+ from typing import List
+ 
+@@ -43,6 +45,7 @@ from pydantic import BaseModel, Field
+ 
+ import common  # noqa: E402
+ import incremental  # noqa: E402
++import lifecycle  # noqa: E402
+ from scorer import Scorer  # noqa: E402
+ from store import HistoryStore  # noqa: E402
+ 
+@@ -52,7 +55,8 @@ LOCK = threading.Lock()   # pontuar + gravar é atômico (duas transações do m
+ 
+ @asynccontextmanager
+ async def lifespan(app: FastAPI):
+-    STATE["scorer"] = Scorer(Path(os.environ.get("FRAUD_V3_ARTIFACTS", common.ARTIFACTS)))
++    STATE["artifacts"] = Path(os.environ.get("FRAUD_V3_ARTIFACTS", common.ARTIFACTS))
++    STATE["scorer"] = Scorer(STATE["artifacts"])
+     STATE["store"] = HistoryStore(Path(os.environ.get("FRAUD_V3_DB", "results/v3/history.db")))
+     STATE["mode"] = os.environ.get("FRAUD_V3_MODE", "incremental")
+     if STATE["mode"] not in ("incremental", "completo"):
+@@ -171,3 +175,52 @@ def label_transaction(tx_id: str, label: Label):
+     if not STATE["store"].set_label(tx_id, label.is_fraud):
+         raise HTTPException(status_code=404, detail=f"tx_id não encontrado: {tx_id}")
+     return {"tx_id": tx_id, "is_fraud": label.is_fraud}
++
++
++@app.post("/v3/admin/reload")
++def reload_model():
++    """Carrega de novo o modelo de FRAUD_V3_ARTIFACTS (por exemplo, depois do retrain_v3.py)."""
++    new = Scorer(STATE["artifacts"])
++    with LOCK:
++        old = STATE["scorer"].config["version"]
++        STATE["scorer"] = new
++    return {"versao_anterior": old, "versao_atual": new.config["version"]}
++
++
++@app.get("/v3/monitor")
++def monitor(days: float = Query(7, gt=0, description="janela, em dias, até a transação mais recente")):
++    """
++    Saúde do modelo nos últimos `days` dias (relógio = transação mais recente do banco):
++      - volume, taxa de alerta e probabilidade média;
++      - PSI das notas contra a referência do modelo atual (< 0,1 estável; > 0,25 investigar);
++      - retornos já recebidos: chargebacks e quantos deles o serviço tinha alertado.
++    Os retornos chegam com semanas de atraso, então a janela recente quase sempre tem poucos.
++    """
++    store, cfg = STATE["store"], STATE["scorer"].config
++    last = store.last_timestamp()
++    if last is None:
++        return {"status": "sem transações"}
++    since = (datetime.strptime(last, "%Y-%m-%d %H:%M:%S") - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
++    tx = store.transactions(since=since)
++    scored = tx[tx["score"].notna()]
++    prob = scored["score"].to_numpy(dtype=float)
++    ref = cfg.get("reference")
++    value = lifecycle.psi(ref, prob) if ref and len(prob) else None
++    fraud = tx["fraud_confirmed"] == 1
++    alerted = tx["alert"] == 1
++    status = ("sem referência" if value is None else
++              "estável" if value < 0.1 else "mudança moderada" if value < 0.25 else "mudança grande: investigar")
++    return {
++        "janela": {"de": since, "ate": last, "dias": days},
++        "modelo": cfg["version"],
++        "transacoes": int(len(tx)),
++        "pontuadas": int(len(scored)),
++        "taxa_de_alerta": round(float(alerted[tx["score"].notna()].mean()), 5) if len(scored) else None,
++        "probabilidade_media": round(float(prob.mean()), 6) if len(prob) else None,
++        "psi": None if value is None else round(value, 4),
++        "deriva": status,
++        "chargebacks_recebidos": int(fraud.sum()),
++        "chargebacks_que_foram_alertados": int((fraud & alerted).sum()),
++        "alertas": int(alerted.sum()),
++    }
++
+diff --git a/src/v3/lifecycle.py b/src/v3/lifecycle.py
+new file mode 100644
+index 0000000..41c305e
+--- /dev/null
++++ b/src/v3/lifecycle.py
+@@ -0,0 +1,233 @@
++"""
++lifecycle.py — Ciclo de vida do modelo: rótulos com atraso, retreino, campeão × desafiante,
++monitoramento de deriva e versões. Usado pela simulação (simulate_v3.py) e pelo retreino a
++partir do banco do serviço (retrain_v3.py), para os dois seguirem exatamente as mesmas regras.
++
++Rótulos com atraso
++    A fraude só é confirmada semanas depois (chargeback). Uma transação conta como rotulada
++    quando tem mais de `delay_days`: fraude se houve chargeback, legítima se não houve.
++    Transações mais novas que isso não entram no treino.
++
++Janelas de um retreino feito no instante `now` (todas só com transações já rotuladas):
++    treino        … até  now − atraso − hold − es
++    es            os `es_days` seguintes: early stopping do XGBoost e calibração isotônica
++    hold          os `hold_days` mais recentes já rotulados: comparação campeão × desafiante.
++                  Nenhum dos dois modelos usou essa janela, então a comparação é justa.
++    O desafiante substitui o campeão só se tiver custo MENOR no hold (custo = valor das
++    fraudes aprovadas + custo de alerta falso × alertas falsos, como no train_v3.py).
++"""
++
++import json
++import shutil
++import time
++from pathlib import Path
++
++import numpy as np
++import pandas as pd
++import xgboost as xgb
++from sklearn.isotonic import IsotonicRegression
++from sklearn.metrics import average_precision_score
++
++import common
++
++DAY = pd.Timedelta(days=1)
++
++
++# ─────────────────────────────────────────────
++# Modelo (booster + calibração), no formato que o Scorer lê
++# ─────────────────────────────────────────────
++class Model:
++    def __init__(self, booster: xgb.Booster, best_iteration: int, cal_x, cal_y, info: dict = None):
++        self.booster = booster
++        self.best_iteration = int(best_iteration)
++        self.cal_x = np.asarray(cal_x, dtype=float)
++        self.cal_y = np.asarray(cal_y, dtype=float)
++        self.info = info or {}
++
++    def raw(self, X) -> np.ndarray:
++        return self.booster.predict(xgb.DMatrix(np.asarray(X, dtype=np.float32)),
++                                    iteration_range=(0, self.best_iteration + 1))
++
++    def prob(self, X) -> np.ndarray:
++        return common.calibrate(self.raw(X), self.cal_x, self.cal_y)
++
++    @classmethod
++    def load(cls, folder: Path) -> "Model":
++        folder = Path(folder)
++        cfg = json.loads((folder / common.CONFIG_FILE).read_text(encoding="utf-8"))
++        booster = xgb.Booster()
++        booster.load_model(str(folder / common.MODEL_FILE))
++        return cls(booster, cfg["best_iteration"], cfg["calibration"]["x"], cfg["calibration"]["y"],
++                   info={"version": cfg.get("version"), "data_until": cfg.get("data_until")})
++
++    def save(self, folder: Path, columns: list, maps: dict, fp_cost: float, extra: dict = None) -> dict:
++        folder = Path(folder)
++        folder.mkdir(parents=True, exist_ok=True)
++        self.booster.save_model(str(folder / common.MODEL_FILE))
++        cfg = {
++            "model": "xgb_recent (Sparkov)",
++            "version": self.info.get("version") or time.strftime("%Y%m%d-%H%M%S"),
++            "feature_columns": columns,
++            "category_maps": maps,
++            "calibration": {"x": self.cal_x.tolist(), "y": self.cal_y.tolist()},
++            "fp_cost": fp_cost,
++            "best_iteration": self.best_iteration,
++            **(extra or {}),
++        }
++        (folder / common.CONFIG_FILE).write_text(json.dumps(cfg, indent=2, ensure_ascii=False),
++                                                 encoding="utf-8")
++        return cfg
++
++
++def fit(X_tr, y_tr, X_es, y_es, seed=42, threads=None, learning_rate=0.05, max_trees=1000) -> Model:
++    """XGBoost (mesmos parâmetros da v2) com early stopping e calibração isotônica em `es`."""
++    from xgboost import XGBClassifier
++    clf = XGBClassifier(
++        n_estimators=max_trees, max_depth=6, learning_rate=learning_rate, subsample=0.8,
++        colsample_bytree=0.8, min_child_weight=5, tree_method="hist",
++        scale_pos_weight=float((y_tr == 0).sum() / max((y_tr == 1).sum(), 1)),
++        eval_metric="aucpr", early_stopping_rounds=50, random_state=seed,
++        n_jobs=threads or -1, verbosity=0,
++    )
++    clf.fit(X_tr, y_tr, eval_set=[(X_es, y_es)], verbose=False)
++    model = Model(clf.get_booster(), clf.best_iteration, [0.0, 1.0], [0.0, 1.0])
++    iso = IsotonicRegression(out_of_bounds="clip", y_min=0.0, y_max=1.0).fit(model.raw(X_es), y_es)
++    model.cal_x, model.cal_y = iso.X_thresholds_, iso.y_thresholds_
++    return model
++
++
++# ─────────────────────────────────────────────
++# Rótulos, deriva e avaliação
++# ─────────────────────────────────────────────
++def matured(times: pd.Series, now: pd.Timestamp, delay_days: float) -> np.ndarray:
++    """Transações com rótulo já conhecido no instante `now`."""
++    return (pd.to_datetime(times) < now - delay_days * DAY).to_numpy()
++
++
++# Faixas fixas de probabilidade, em escala log: a maioria das notas de fraude fica perto de
++# zero, e faixas por quantil colapsariam todas num bin só (o PSI deixaria de ver mudanças).
++PSI_EDGES = [1e-5, 1e-4, 1e-3, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75]
++
++
++def reference_bins(prob: np.ndarray, edges=PSI_EDGES) -> dict:
++    """Distribuição de referência das notas (para o PSI): faixas fixas e a fração em cada uma."""
++    edges = np.asarray(edges, dtype=float)
++    counts = np.bincount(np.searchsorted(edges, prob, side="right"), minlength=len(edges) + 1)
++    return {"edges": edges.tolist(), "fractions": (counts / max(len(prob), 1)).tolist()}
++
++
++def psi(reference: dict, prob: np.ndarray, eps: float = 1e-4) -> float:
++    """
++    Population Stability Index das notas atuais contra a referência.
++    Leitura usual: < 0,1 estável; 0,1–0,25 mudança moderada; > 0,25 mudança grande.
++    """
++    if len(prob) == 0:
++        return float("nan")
++    edges = np.asarray(reference["edges"])
++    expected = np.asarray(reference["fractions"]) + eps
++    counts = np.bincount(np.searchsorted(edges, prob, side="right"), minlength=len(edges) + 1)
++    actual = counts / len(prob) + eps
++    return float(np.sum((actual - expected) * np.log(actual / expected)))
++
++
++def evaluate(y, prob, amount, fp_cost) -> dict:
++    alert = common.decide(prob, amount, fp_cost)
++    out = common.policy_cost(y, alert, amount, fp_cost)
++    out["pr_auc"] = (round(float(average_precision_score(y, prob)), 4)
++                     if 0 < np.sum(y) < len(y) else None)
++    out["taxa_de_alerta"] = round(float(alert.mean()), 5) if len(alert) else None
++    return out
++
++
++# ─────────────────────────────────────────────
++# Retreino com portão campeão × desafiante
++# ─────────────────────────────────────────────
++def retrain(feats: pd.DataFrame, columns: list, y: np.ndarray, now: pd.Timestamp, *,
++            champion: Model = None, fp_cost: float, delay_days: float = 30, es_days: float = 15,
++            hold_days: float = 15, seed: int = 42, threads=None, learning_rate: float = 0.05,
++            max_trees: int = 1000) -> dict:
++    """
++    feats: features de todas as transações (colunas `columns`, `time`, `amount`)
++    y:     rótulo conhecido em `now` (só é lido onde a transação já amadureceu)
++    Devolve {"challenger", "promote", "report"}; challenger é None se não deu para treinar.
++    """
++    t = pd.to_datetime(feats["time"])
++    cut_hold_end = now - delay_days * DAY
++    cut_hold = cut_hold_end - hold_days * DAY
++    cut_es = cut_hold - es_days * DAY
++    win = {"treino": (t < cut_es).to_numpy(),
++           "es": ((t >= cut_es) & (t < cut_hold)).to_numpy(),
++           "hold": ((t >= cut_hold) & (t < cut_hold_end)).to_numpy()}
++    report = {"now": str(now), "janelas": {"treino_ate": str(cut_es), "es": [str(cut_es), str(cut_hold)],
++                                            "hold": [str(cut_hold), str(cut_hold_end)]},
++              "n": {k: int(m.sum()) for k, m in win.items()},
++              "fraudes": {k: int(y[m].sum()) for k, m in win.items()}}
++    if min(report["fraudes"].values()) == 0:
++        report["motivo"] = "alguma janela sem fraude rotulada; retreino pulado"
++        return {"challenger": None, "promote": False, "report": report}
++
++    X = feats[columns].to_numpy(dtype=np.float32)
++    amount = feats["amount"].to_numpy()
++    t0 = time.perf_counter()
++    challenger = fit(X[win["treino"]], y[win["treino"]], X[win["es"]], y[win["es"]],
++                     seed=seed, threads=threads, learning_rate=learning_rate, max_trees=max_trees)
++    report["segundos_treino"] = round(time.perf_counter() - t0, 1)
++    report["arvores"] = challenger.best_iteration + 1
++
++    h = win["hold"]
++    p_ch = challenger.prob(X[h])
++    report["desafiante_hold"] = evaluate(y[h], p_ch, amount[h], fp_cost)
++    challenger.info["reference"] = reference_bins(challenger.prob(X[win["es"]]))
++    challenger.info["data_until"] = str(cut_hold)          # último dado que o desafiante viu
++    seen = (champion.info.get("data_until") if champion is not None else None)
++    if seen and pd.Timestamp(seen) > cut_hold:
++        report["aviso"] = (f"o campeão usou dados até {str(seen)[:10]}, depois do início do hold "
++                           f"({str(cut_hold)[:10]}): a comparação favorece o campeão")
++    if champion is None:
++        report["campeao_hold"] = None
++        promote = True
++        report["decisao"] = "primeiro modelo"
++    else:
++        report["campeao_hold"] = evaluate(y[h], champion.prob(X[h]), amount[h], fp_cost)
++        promote = report["desafiante_hold"]["custo_total"] < report["campeao_hold"]["custo_total"]
++        report["decisao"] = "promovido" if promote else "mantém o campeão"
++    return {"challenger": challenger, "promote": promote, "report": report}
++
++
++# ─────────────────────────────────────────────
++# Versões no disco
++# ─────────────────────────────────────────────
++def publish(model: Model, artifacts: Path, columns: list, maps: dict, fp_cost: float,
++            report: dict, promote: bool) -> dict:
++    """
++    Grava a versão em artifacts/versions/<versão>/ e, se promovida, copia para artifacts/
++    (que é de onde o serviço carrega). Registra tudo em artifacts/versions.json.
++    """
++    artifacts = Path(artifacts)
++    version = model.info.get("version") or time.strftime("%Y%m%d-%H%M%S")
++    current_cfg = artifacts / common.CONFIG_FILE
++    current = (json.loads(current_cfg.read_text(encoding="utf-8")).get("version")
++               if current_cfg.exists() else None)
++    folder, k = artifacts / "versions" / version, 1
++    while folder.exists() or folder.name == current:   # mesmo segundo de outra versão
++        k += 1
++        folder = artifacts / "versions" / f"{version}-{k}"
++    version = folder.name
++    model.info["version"] = version
++    cfg = model.save(folder, columns, maps, fp_cost, extra={
++        "reference": model.info.get("reference"),
++        "trained_until": report["janelas"]["treino_ate"],
++        "data_until": model.info.get("data_until"),
++        "retrain_report": report,
++    })
++    if promote:
++        for name in (common.MODEL_FILE, common.CONFIG_FILE):
++            shutil.copy2(folder / name, artifacts / name)
++    log_path = artifacts / "versions.json"
++    log = json.loads(log_path.read_text(encoding="utf-8")) if log_path.exists() else []
++    log.append({"versao": version, "promovida": bool(promote), "decisao": report.get("decisao"),
++                "custo_desafiante_hold": report["desafiante_hold"]["custo_total"],
++                "custo_campeao_hold": (report["campeao_hold"] or {}).get("custo_total"),
++                "now": report["now"]})
++    log_path.write_text(json.dumps(log, indent=2, ensure_ascii=False), encoding="utf-8")
++    return cfg
+diff --git a/src/v3/retrain_v3.py b/src/v3/retrain_v3.py
+new file mode 100644
+index 0000000..d63326c
+--- /dev/null
++++ b/src/v3/retrain_v3.py
+@@ -0,0 +1,110 @@
++"""
++retrain_v3.py — Retreino a partir do banco do serviço, com portão campeão × desafiante.
++
++  1. lê todas as transações do SQLite do serviço e calcula as features com o pipeline do treino;
++  2. rótulo: fraude se houve chargeback (POST /v3/transactions/{tx_id}/label); legítima se a
++     transação tem mais de --delay-days e não foi contestada; mais nova que isso não entra;
++  3. treina o desafiante e compara com o modelo atual (campeão) numa janela recente que nenhum
++     dos dois viu, pelo custo (lifecycle.py);
++  4. grava a versão em results/v3/sparkov/versions/<versão>/ e, se o desafiante ganhou,
++     promove: copia para results/v3/sparkov/. A API passa a usá-lo depois de
++     POST /v3/admin/reload (ou de reiniciar).
++
++"Agora" é a transação mais recente do banco (os dados do Sparkov são de 2019–2020); use
++--now para fixar outra data.
++
++Uso (a partir da RAIZ):
++    python src/v3/retrain_v3.py
++    python src/v3/retrain_v3.py --dry-run          # treina e compara, sem promover
++"""
++
++import argparse
++import json
++import logging
++import sys
++from pathlib import Path
++
++_HERE = Path(__file__).resolve().parent
++if str(_HERE) not in sys.path:
++    sys.path.insert(0, str(_HERE))
++
++import numpy as np
++import pandas as pd
++
++import common  # noqa: E402
++import data_v2  # noqa: E402
++import lifecycle  # noqa: E402
++from scorer import TO_SPARKOV  # noqa: E402
++from store import HistoryStore  # noqa: E402
++
++logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
++logger = logging.getLogger(__name__)
++
++
++def store_features(store: HistoryStore, maps: dict) -> pd.DataFrame:
++    """Features de todas as transações do banco, com o pipeline do treino (data_v2)."""
++    tx = store.transactions()
++    raw = tx[list(TO_SPARKOV)].rename(columns=TO_SPARKOV)
++    raw["trans_date_trans_time"] = pd.to_datetime(raw["trans_date_trans_time"], format="%Y-%m-%d %H:%M:%S")
++    raw["is_fraud"] = (tx["fraud_confirmed"] == 1).astype(int)          # chargeback recebido
++    return data_v2.features_for_entity(data_v2.sparkov_frame(raw), maps)
++
++
++def main(argv=None):
++    ap = argparse.ArgumentParser(description="Retreino a partir do banco do serviço")
++    ap.add_argument("--db", type=Path, default=Path("results/v3/history.db"))
++    ap.add_argument("--artifacts", type=Path, default=common.ARTIFACTS)
++    ap.add_argument("--now", default=None)
++    ap.add_argument("--delay-days", type=float, default=30)
++    ap.add_argument("--es-days", type=float, default=15)
++    ap.add_argument("--hold-days", type=float, default=15)
++    ap.add_argument("--fp-cost", type=float, default=None, help="padrão: o do modelo atual")
++    ap.add_argument("--fast", action="store_true", help="learning rate 0.1 e no máx. 400 árvores")
++    ap.add_argument("--dry-run", action="store_true", help="não promove, só compara")
++    ap.add_argument("--threads", type=int, default=None)
++    ap.add_argument("--seed", type=int, default=42)
++    a = ap.parse_args(argv)
++
++    cfg = json.loads((a.artifacts / common.CONFIG_FILE).read_text(encoding="utf-8"))
++    champion = lifecycle.Model.load(a.artifacts)
++    fp_cost = a.fp_cost if a.fp_cost is not None else float(cfg["fp_cost"])
++    cols, maps = cfg["feature_columns"], cfg["category_maps"]
++
++    store = HistoryStore(a.db)
++    now = pd.Timestamp(a.now or store.last_timestamp())
++    logger.info(f"Lendo {a.db} e calculando features...")
++    feats = store_features(store, maps)
++    store.close()
++    y = np.where(lifecycle.matured(feats["time"], now, a.delay_days), feats["is_fraud"].to_numpy(), 0)
++    logger.info(f"  {len(feats):,} transações | agora = {now:%Y-%m-%d %H:%M} | "
++                f"{int(lifecycle.matured(feats['time'], now, a.delay_days).sum()):,} já rotuladas")
++
++    res = lifecycle.retrain(feats, cols, y, now, champion=champion, fp_cost=fp_cost,
++                            delay_days=a.delay_days, es_days=a.es_days, hold_days=a.hold_days,
++                            seed=a.seed, threads=a.threads,
++                            **({"learning_rate": 0.1, "max_trees": 400} if a.fast else {}))
++    rep = res["report"]
++    if res["challenger"] is None:
++        raise SystemExit(f"Retreino não feito: {rep['motivo']}")
++    ch, ca = rep["desafiante_hold"], rep["campeao_hold"]
++    logger.info(f"  Janela de comparação (hold): {rep['janelas']['hold'][0][:10]} → "
++                f"{rep['janelas']['hold'][1][:10]} | {rep['n']['hold']:,} transações, "
++                f"{rep['fraudes']['hold']} fraudes")
++    logger.info(f"  {'':<14}{'custo':>10}{'PR-AUC':>9}{'alertas':>9}{'fraudes pegas':>15}")
++    for name, m in (("campeão", ca), ("desafiante", ch)):
++        logger.info(f"  {name:<14}{m['custo_total']:>10,.0f}{m['pr_auc'] or 0:>9.4f}{m['alertas']:>9,}"
++                    f"{m['fraudes_pegas']:>8} de {m['fraudes_total']}")
++    if rep.get("aviso"):
++        logger.warning(f"  Atenção: {rep['aviso']}. Para uma comparação justa, rode o retreino com "
++                       f"o banco avançado pelo menos --delay-days + --hold-days além desse ponto.")
++    promote = res["promote"] and not a.dry_run
++    out = lifecycle.publish(res["challenger"], a.artifacts, cols, maps, fp_cost, rep, promote)
++    if promote:
++        logger.info(f"✅ Versão {out['version']} promovida. Recarregue a API: POST /v3/admin/reload")
++    else:
++        why = "--dry-run" if a.dry_run else "o campeão teve custo menor ou igual"
++        logger.info(f"Versão {out['version']} gravada em versions/, sem promover ({why}).")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/src/v3/seed_store_v3.py b/src/v3/seed_store_v3.py
+new file mode 100644
+index 0000000..48dac17
+--- /dev/null
++++ b/src/v3/seed_store_v3.py
+@@ -0,0 +1,76 @@
++"""
++seed_store_v3.py — Carrega no banco do serviço o histórico do Sparkov até uma data, com os
++retornos de fraude (chargebacks) já conhecidos. Serve para o serviço começar com histórico
++e para demonstrar o retreino a partir do banco (retrain_v3.py).
++
++As fraudes entram com fraud_confirmed = 1. As transações legítimas ficam sem retorno (NULL),
++como na vida real: ninguém confirma que uma compra era legítima; ela passa a contar como
++legítima quando fica mais velha que o atraso do chargeback sem ter sido contestada.
++
++Uso (a partir da RAIZ):
++    python src/v3/seed_store_v3.py                          # até o início do teste da v2
++    python src/v3/seed_store_v3.py --until 2020-08-01 --cards 200 --replace
++"""
++
++import argparse
++import json
++import sys
++import time
++from pathlib import Path
++
++_HERE = Path(__file__).resolve().parent
++if str(_HERE) not in sys.path:
++    sys.path.insert(0, str(_HERE))
++
++import pandas as pd
++
++import common  # noqa: E402,F401
++import data_v2  # noqa: E402
++from scorer import TO_SPARKOV  # noqa: E402
++from store import HistoryStore  # noqa: E402
++
++FROM_SPARKOV = {v: k for k, v in TO_SPARKOV.items()}
++
++
++def main(argv=None):
++    ap = argparse.ArgumentParser(description="Carrega histórico do Sparkov no banco do serviço")
++    ap.add_argument("--db", type=Path, default=Path("results/v3/history.db"))
++    ap.add_argument("--until", default=None, help="carrega transações antes desta data (padrão: início do teste)")
++    ap.add_argument("--cards", type=int, default=None, help="só N cartões sorteados (padrão: todos)")
++    ap.add_argument("--replace", action="store_true", help="apaga o banco existente antes")
++    ap.add_argument("--raw", type=Path, default=data_v2.RAW)
++    ap.add_argument("--data-dir", type=Path, default=Path("data/processed/v2"))
++    ap.add_argument("--seed", type=int, default=0)
++    a = ap.parse_args(argv)
++
++    if a.db.exists():
++        if not a.replace:
++            raise SystemExit(f"{a.db} já existe. Use --replace para recriar.")
++        for suffix in ("", "-wal", "-shm"):
++            Path(str(a.db) + suffix).unlink(missing_ok=True)
++    until = pd.Timestamp(a.until or json.loads(
++        (a.data_dir / "sparkov_meta.json").read_text(encoding="utf-8"))["cut_test"])
++
++    raw = pd.concat([pd.read_csv(a.raw / "fraud-train-test" / f, usecols=data_v2.SPARKOV_RAW_COLS)
++                     for f in ("fraudTrain.csv", "fraudTest.csv")], ignore_index=True)
++    if a.cards:
++        cards = pd.Series(raw["cc_num"].unique()).sample(n=a.cards, random_state=a.seed)
++        raw = raw[raw["cc_num"].isin(set(cards))]
++    raw = raw[pd.to_datetime(raw["trans_date_trans_time"]) < until]
++    svc = raw.rename(columns=FROM_SPARKOV)
++    svc["card_id"] = svc["card_id"].astype(str)
++    svc["tx_id"] = [f"seed{i}" for i in range(len(svc))]
++    svc["fraud_confirmed"] = svc["is_fraud"].where(svc["is_fraud"] == 1)   # só chargebacks
++
++    t0 = time.perf_counter()
++    store = HistoryStore(a.db)
++    store.insert_many(svc)
++    stats = store.stats()
++    store.close()
++    print(f"✅ {a.db}: {stats['transacoes']:,} transações de {stats['cartoes']:,} cartões até "
++          f"{until:%Y-%m-%d} ({stats['com_retorno']:,} chargebacks) em {time.perf_counter() - t0:.0f}s")
++    print("   O estado incremental de cada cartão é montado na primeira transação dele na API.")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/src/v3/simulate_v3.py b/src/v3/simulate_v3.py
+new file mode 100644
+index 0000000..ca0a47f
+--- /dev/null
++++ b/src/v3/simulate_v3.py
+@@ -0,0 +1,148 @@
++"""
++simulate_v3.py — Vale a pena retreinar? Simulação do modelo em produção, período a período.
++
++O modelo entra "no ar" em --start (padrão: início da validação da v2, 21/06/2020) e o tempo
++avança em períodos de --period-days (padrão 30). Em cada período:
++  - as transações do período são pontuadas e decididas por custo;
++  - os rótulos chegam com --delay-days de atraso (chargebacks): só transações mais antigas
++    que isso entram em qualquer treino;
++  - no fim do período, um desafiante é treinado com tudo o que já está rotulado e substitui o
++    campeão só se tiver custo menor numa janela recente que nenhum dos dois viu (lifecycle.py).
++
++Duas estratégias, com o mesmo primeiro modelo:
++  fixo        nunca retreina
++  retreino    retreina todo período, com o portão campeão × desafiante
++
++Também mostra, por período, a taxa de alerta e o PSI das notas contra a referência do modelo
++em uso (deriva). As features vêm do data_v2 (as mesmas do serviço, conferido no replay_v3.py).
++
++Uso (a partir da RAIZ, depois de `python src/v2/data_v2.py --source sparkov`):
++    python src/v3/simulate_v3.py
++    python src/v3/simulate_v3.py --fast                    # árvores mais rápidas (lr 0.1)
++    python src/v3/simulate_v3.py --delay-days 45 --period-days 15
++
++Saída: results/v3/sparkov/simulation.json
++"""
++
++import argparse
++import json
++import logging
++import sys
++import time
++from pathlib import Path
++
++_HERE = Path(__file__).resolve().parent
++if str(_HERE) not in sys.path:
++    sys.path.insert(0, str(_HERE))
++
++import numpy as np
++import pandas as pd
++
++import common  # noqa: E402
++import lifecycle  # noqa: E402
++
++logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
++logger = logging.getLogger(__name__)
++
++
++def main(argv=None):
++    ap = argparse.ArgumentParser(description="Simulação do ciclo de retreino")
++    ap.add_argument("--start", default=None, help="data em que o modelo entra no ar (padrão: início da validação)")
++    ap.add_argument("--period-days", type=float, default=30)
++    ap.add_argument("--delay-days", type=float, default=30, help="atraso até o rótulo (chargeback)")
++    ap.add_argument("--es-days", type=float, default=15)
++    ap.add_argument("--hold-days", type=float, default=15)
++    ap.add_argument("--fp-cost", type=float, default=10.0)
++    ap.add_argument("--fast", action="store_true", help="learning rate 0.1 e no máx. 400 árvores")
++    ap.add_argument("--threads", type=int, default=None)
++    ap.add_argument("--seed", type=int, default=42)
++    ap.add_argument("--data-dir", type=Path, default=Path("data/processed/v2"))
++    ap.add_argument("--out", type=Path, default=common.ARTIFACTS / "simulation.json")
++    a = ap.parse_args(argv)
++
++    df = pd.read_pickle(a.data_dir / "sparkov.pkl")
++    meta = json.loads((a.data_dir / "sparkov_meta.json").read_text(encoding="utf-8"))
++    F = meta["features"]
++    cols = F["tx_num"] + F["tx_codes"] + F["hist"] + F["recent"]
++    df = df.sort_values("time", kind="stable").reset_index(drop=True)
++    y_true = df["is_fraud"].to_numpy().astype(int)
++    X = df[cols].to_numpy(dtype=np.float32)
++    amount = df["amount"].to_numpy()
++    t = df["time"]
++    start = pd.Timestamp(a.start or meta["cut_val"])
++    end = t.max()
++    fit_kw = dict(fp_cost=a.fp_cost, delay_days=a.delay_days, es_days=a.es_days,
++                  hold_days=a.hold_days, seed=a.seed, threads=a.threads,
++                  **({"learning_rate": 0.1, "max_trees": 400} if a.fast else {}))
++
++    def labels_at(now):
++        # na simulação, o rótulo verdadeiro fica disponível depois do atraso
++        return np.where(lifecycle.matured(t, now, a.delay_days), y_true, 0)
++
++    logger.info(f"Modelo no ar em {start:%Y-%m-%d} | períodos de {a.period_days:g} dias | "
++                f"rótulos com {a.delay_days:g} dias de atraso | custo de alerta falso {a.fp_cost:g}")
++    first = lifecycle.retrain(df, cols, labels_at(start), start, champion=None, **fit_kw)
++    if first["challenger"] is None:
++        raise SystemExit(f"Não deu para treinar o primeiro modelo: {first['report'].get('motivo')}")
++    static = current = first["challenger"]
++    static.info["version"] = current.info["version"] = "inicial"
++    logger.info(f"  modelo inicial: {first['report']['arvores']} árvores, treinado até "
++                f"{first['report']['janelas']['treino_ate'][:10]} ({first['report']['segundos_treino']:.0f}s)")
++
++    periods, retrains, version_n = [], [], 0
++    p_start = start
++    while p_start < end:
++        p_end = min(p_start + a.period_days * lifecycle.DAY, end + lifecycle.DAY)
++        m = ((t >= p_start) & (t < p_end)).to_numpy()
++        row = {"inicio": f"{p_start:%Y-%m-%d}", "fim": f"{p_end:%Y-%m-%d}", "n": int(m.sum()),
++               "fraudes": int(y_true[m].sum()), "modelo_retreino": current.info["version"]}
++        for name, model in (("fixo", static), ("retreino", current)):
++            prob = model.prob(X[m])
++            ev = lifecycle.evaluate(y_true[m], prob, amount[m], a.fp_cost)
++            ev["psi"] = round(lifecycle.psi(model.info["reference"], prob), 4)
++            row[name] = ev
++        periods.append(row)
++        logger.info(f"  {row['inicio']} → {row['fim']}: custo fixo {row['fixo']['custo_total']:>9,.0f} | "
++                    f"retreino {row['retreino']['custo_total']:>9,.0f} ({row['modelo_retreino']}) | "
++                    f"PSI {row['retreino']['psi']:.3f} | alerta {row['retreino']['taxa_de_alerta']:.4f}")
++
++        p_start = p_end
++        if p_start >= end:
++            break
++        res = lifecycle.retrain(df, cols, labels_at(p_start), p_start, champion=current, **fit_kw)
++        rep = res["report"]
++        if res["challenger"] is not None and res["promote"]:
++            version_n += 1
++            res["challenger"].info["version"] = f"v{version_n}"
++            current = res["challenger"]
++        retrains.append(rep)
++        if res["challenger"] is None:
++            logger.info(f"  retreino em {p_start:%Y-%m-%d}: {rep['motivo']}")
++        else:
++            logger.info(f"  retreino em {p_start:%Y-%m-%d}: hold custo campeão "
++                        f"{rep['campeao_hold']['custo_total']:,.0f} × desafiante "
++                        f"{rep['desafiante_hold']['custo_total']:,.0f} → {rep['decisao']} "
++                        f"({rep['segundos_treino']:.0f}s)")
++
++    total = {k: round(sum(p[k]["custo_total"] for p in periods), 2) for k in ("fixo", "retreino")}
++    caught = {k: sum(p[k]["fraudes_pegas"] for p in periods) for k in ("fixo", "retreino")}
++    n_fraud = sum(p["fraudes"] for p in periods)
++    logger.info("\n" + "=" * 80)
++    logger.info(f"  {'estratégia':<12}{'custo total':>14}{'fraudes pegas':>18}")
++    for k in ("fixo", "retreino"):
++        logger.info(f"  {k:<12}{total[k]:>14,.0f}{caught[k]:>11,} de {n_fraud:,}")
++    diff = (total["fixo"] - total["retreino"]) / total["fixo"] if total["fixo"] else 0
++    logger.info(f"  Retreinar {'reduziu' if diff > 0 else 'aumentou'} o custo em {abs(diff):.1%}. "
++                f"Promoções: {version_n} de {len(retrains)} retreinos.")
++    logger.info("=" * 80)
++
++    a.out.parent.mkdir(parents=True, exist_ok=True)
++    a.out.write_text(json.dumps({"config": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()},
++                                 "inicio": str(start), "periodos": periods, "retreinos": retrains,
++                                 "total": total, "fraudes_pegas": caught, "fraudes": n_fraud},
++                                indent=2, ensure_ascii=False), encoding="utf-8")
++    logger.info(f"✅ {a.out}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/src/v3/store.py b/src/v3/store.py
+index 405c9c5..cdba105 100644
+--- a/src/v3/store.py
++++ b/src/v3/store.py
+@@ -114,11 +114,26 @@ class HistoryStore:
+             return [r[0] for r in self._conn.execute("SELECT DISTINCT card_id FROM transactions")]
+ 
+     def insert_many(self, df: pd.DataFrame) -> None:
+-        """Carga inicial de histórico (sem nota)."""
++        """Carga em lote (histórico inicial). Usa score/alert/fraud_confirmed se vierem no df."""
++        extra = [c for c in ("score", "alert", "fraud_confirmed") if c in df.columns]
++        cols = COLUMNS + extra
++        data = df[cols].astype(object).where(df[cols].notna(), None)
+         with self._lock, self._conn:
+             self._conn.executemany(
+-                f"INSERT INTO transactions ({', '.join(COLUMNS)}) VALUES ({', '.join('?' * len(COLUMNS))})",
+-                df[COLUMNS].itertuples(index=False, name=None))
++                f"INSERT INTO transactions ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
++                data.itertuples(index=False, name=None))
++
++    def transactions(self, since: str = None) -> pd.DataFrame:
++        """Transações (com nota, alerta e retorno), por cartão e em ordem de horário."""
++        where, params = ("WHERE timestamp >= ?", (since,)) if since else ("", ())
++        with self._lock:
++            return pd.read_sql_query(
++                f"SELECT {', '.join(COLUMNS)}, score, alert, fraud_confirmed FROM transactions "
++                f"{where} ORDER BY card_id, timestamp, seq", self._conn, params=params)
++
++    def last_timestamp(self):
++        with self._lock:
++            return self._conn.execute("SELECT MAX(timestamp) FROM transactions").fetchone()[0]
+ 
+     def set_label(self, tx_id: str, is_fraud: bool) -> bool:
+         with self._lock, self._conn:
+diff --git a/src/v3/train_v3.py b/src/v3/train_v3.py
+index d6a9f39..7467e02 100644
+--- a/src/v3/train_v3.py
++++ b/src/v3/train_v3.py
+@@ -32,6 +32,7 @@ from sklearn.isotonic import IsotonicRegression
+ from sklearn.metrics import average_precision_score, roc_auc_score
+ 
+ import common  # noqa: E402  (também põe src/v2 no sys.path)
++import lifecycle  # noqa: E402
+ import run_v2  # noqa: E402
+ 
+ logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+@@ -102,6 +103,9 @@ def main(argv=None):
+         # o model.json guarda todas as árvores; o serviço usa só até a melhor iteração
+         "best_iteration": int(model.best_iteration),
+         "trained_until": meta["cut_val"],
++        "data_until": meta["cut_test"],      # a validação (early stopping e calibração) vai até aqui
++        # distribuição das notas na validação: referência do monitoramento de deriva (PSI)
++        "reference": lifecycle.reference_bins(prob["val"]),
+     }
+     (a.out / common.CONFIG_FILE).write_text(json.dumps(config, indent=2, ensure_ascii=False),
+                                             encoding="utf-8")
+diff --git a/tests/test_v3_lifecycle.py b/tests/test_v3_lifecycle.py
+new file mode 100644
+index 0000000..4b3ca95
+--- /dev/null
++++ b/tests/test_v3_lifecycle.py
+@@ -0,0 +1,97 @@
++"""Ciclo de retreino: PSI, rótulos com atraso, portão campeão × desafiante, simulação e
++retreino a partir do banco do serviço (com recarga e monitoramento na API)."""
++
++import json
++import sys
++from pathlib import Path
++
++import numpy as np
++import pandas as pd
++import pytest
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT / "src" / "v3"))
++import common  # noqa: E402,F401
++import lifecycle  # noqa: E402
++
++from test_v2 import write_v2_raw  # noqa: E402
++
++WINDOWS = ["--delay-days", "30", "--es-days", "60", "--hold-days", "60"]
++
++
++def test_psi_estavel_e_mudanca():
++    rng = np.random.default_rng(0)
++    base = np.r_[np.zeros(9000), rng.uniform(0.001, 0.05, 900), rng.uniform(0.1, 0.9, 100)]
++    ref = lifecycle.reference_bins(base)
++    assert lifecycle.psi(ref, base) == pytest.approx(0, abs=1e-9)
++    same = np.r_[np.zeros(9000), rng.uniform(0.001, 0.05, 900), rng.uniform(0.1, 0.9, 100)]
++    assert lifecycle.psi(ref, same) < 0.1
++    shifted = np.r_[np.zeros(7000), rng.uniform(0.001, 0.05, 2500), rng.uniform(0.1, 0.9, 500)]
++    assert lifecycle.psi(ref, shifted) > 0.25
++
++
++def test_rotulo_so_depois_do_atraso():
++    t = pd.Series(pd.to_datetime(["2020-01-01", "2020-01-20", "2020-02-05"]))
++    assert lifecycle.matured(t, pd.Timestamp("2020-02-10"), 30).tolist() == [True, False, False]
++
++
++@pytest.fixture
++def project(tmp_path, monkeypatch):
++    import data_v2
++    import train_v3
++
++    write_v2_raw(tmp_path, n_cards=80)
++    monkeypatch.chdir(tmp_path)
++    data_v2.build("sparkov")
++    train_v3.main(["--threads", "1"])
++    return tmp_path
++
++
++@pytest.mark.slow
++def test_simulacao(project):
++    import simulate_v3
++
++    simulate_v3.main(["--fast", "--threads", "1", "--period-days", "60"] + WINDOWS)
++    out = json.loads((project / "results/v3/sparkov/simulation.json").read_text())
++    assert out["periodos"] and set(out["total"]) == {"fixo", "retreino"}
++    first = out["periodos"][0]
++    assert first["fixo"] == first["retreino"]                     # mesmo modelo no 1º período
++    assert sum(p["n"] for p in out["periodos"]) > 0
++    for r in out["retreinos"]:
++        assert "motivo" in r or r["decisao"] in ("promovido", "mantém o campeão")
++
++
++@pytest.mark.slow
++def test_retreino_pelo_banco_e_api(project, monkeypatch):
++    from fastapi.testclient import TestClient
++    import retrain_v3
++    import seed_store_v3
++
++    db = project / "results/v3/history.db"
++    seed_store_v3.main(["--db", str(db), "--until", "2030-01-01"])
++    v_before = json.loads((project / "results/v3/sparkov/service_config.json").read_text())["version"]
++    retrain_v3.main(["--db", str(db), "--fast", "--threads", "1"] + WINDOWS)
++
++    log = json.loads((project / "results/v3/sparkov/versions.json").read_text())
++    assert len(log) == 1 and log[0]["decisao"] in ("promovido", "mantém o campeão")
++    version_dir = project / "results/v3/sparkov/versions" / log[0]["versao"]
++    assert (version_dir / "model.json").exists()
++    v_after = json.loads((project / "results/v3/sparkov/service_config.json").read_text())["version"]
++    assert (v_after == log[0]["versao"]) == log[0]["promovida"]
++    assert (v_after == v_before) == (not log[0]["promovida"])
++
++    monkeypatch.setenv("FRAUD_V3_DB", str(db))
++    import app_v3
++    with TestClient(app_v3.app) as c:
++        m = c.get("/v3/monitor", params={"days": 3000}).json()
++        assert m["transacoes"] > 0 and m["chargebacks_recebidos"] > 0
++        assert m["pontuadas"] == 0 and m["psi"] is None          # carga em lote: sem notas
++        tx = {"tx_id": "novo", "card_id": "40000000000", "timestamp": "2031-01-01T12:00:00",
++              "amount": 30.0, "merchant": "fraud_m1", "category": "grocery_pos", "merchant_lat": 40.1,
++              "merchant_long": -74.0, "card_lat": 40.0, "card_long": -74.2, "city_pop": 1000,
++              "dob": "1985-03-01"}
++        assert c.post("/v3/transactions", json=tx).status_code == 200
++        m = c.get("/v3/monitor", params={"days": 1}).json()
++        assert m["pontuadas"] == 1 and m["psi"] is not None
++        r = c.post("/v3/admin/reload").json()
++        assert r["versao_atual"] == v_after

@@ -32,6 +32,7 @@ from sklearn.isotonic import IsotonicRegression
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 import common  # noqa: E402  (também põe src/v2 no sys.path)
+import lifecycle  # noqa: E402
 import run_v2  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
@@ -102,6 +103,9 @@ def main(argv=None):
         # o model.json guarda todas as árvores; o serviço usa só até a melhor iteração
         "best_iteration": int(model.best_iteration),
         "trained_until": meta["cut_val"],
+        "data_until": meta["cut_test"],      # a validação (early stopping e calibração) vai até aqui
+        # distribuição das notas na validação: referência do monitoramento de deriva (PSI)
+        "reference": lifecycle.reference_bins(prob["val"]),
     }
     (a.out / common.CONFIG_FILE).write_text(json.dumps(config, indent=2, ensure_ascii=False),
                                             encoding="utf-8")

@@ -59,7 +59,7 @@ def test_replay_reproduz_o_lote(v3_project, capsys):
     assert replay_v3.main(["--cards", "15"])
     out = capsys.readouterr().out
     assert "Decisões diferentes:                      0" in out
-    report = json.loads((v3_project / "results/v3/sparkov/policy_report.json").read_text())
+    report = json.loads((v3_project / "results/v3/sparkov/policy_report.json").read_text(encoding="utf-8"))
     assert set(report["policies"]) == {"sem_modelo", "limiar_fixo_max_f1", "decisao_por_custo"}
 
 

@@ -113,7 +113,7 @@ def test_split_por_data_e_uid_do_ieee(v2_project):
     ieee = pd.read_pickle("data/processed/v2/ieee.pkl")
     # dois clientes por card1 (addr1 diferente) → uid separa os dois
     assert ieee["entity"].nunique() > ieee["entity"].str.split("_").str[0].nunique()
-    meta = json.loads(Path("data/processed/v2/ieee_meta.json").read_text())
+    meta = json.loads(Path("data/processed/v2/ieee_meta.json").read_text(encoding="utf-8"))
     assert meta["clock_is_real"] is False
     f = meta["features"]
     # colunas ampliadas e identidade entram pelos prefixos x_ (numérica) e k_ (categórica)
@@ -141,7 +141,7 @@ def test_v2_ponta_a_ponta(v2_project):
     for source in ("sparkov", "ieee"):
         data_v2.build(source)
         run_v2.main(["--source", source, "--epochs", "2", "--bootstrap", "5", "--threads", "1"])
-        m = json.loads(Path(f"results/v2/{source}/metrics.json").read_text())
+        m = json.loads(Path(f"results/v2/{source}/metrics.json").read_text(encoding="utf-8"))
         assert [r["model"] for r in m["models"]] == ["xgb_tx", "xgb_hist", "xgb_recent", "gru", "ensemble"]
         assert m["ablation_gru"] is not None
         assert Path(f"results/v2/{source}/gru.pt").exists()

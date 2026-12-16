@@ -166,6 +166,17 @@ Teste (277.859 transações, 924 fraudes, custo de alerta falso = 10):
 | Limiar fixo (max-F1) | 11.935 | 97,6% | 895 | 18 | 877 |
 | Decisão por custo | 4.122 | 99,6% | 1.092 | 197 | 895 |
 
+Sensibilidade ao custo de um alerta falso (o limiar fixo de max-F1 serve de comparação):
+
+| Custo de um alerta falso | Custo (decisão por custo) | Custo (limiar fixo) | Economia | Alertas falsos | Fraudes pegas (de 924) |
+|---|---|---|---|---|---|
+| 5 | 2.810 | 11.845 | 76% | 284 | 903 |
+| 10 | 4.122 | 11.935 | 65% | 197 | 895 |
+| 25 | 5.819 | 12.205 | 52% | 131 | 886 |
+| 50 | 8.039 | 12.655 | 36% | 109 | 883 |
+
+Quanto mais caro o alerta falso, mais conservador o serviço fica: menos alertas falsos, e algumas fraudes baratas a mais aprovadas. O limiar fixo deixa passar fraudes que somam ~11.750 (cerca de 250 cada). A decisão por custo deixa passar 1.400 a 2.600, sempre as de menor valor.
+
 Com o mesmo modelo, a decisão por custo reduz o prejuízo em 65% em relação ao limiar fixo. Ela aceita mais alertas falsos (0,07% das transações legítimas) para não deixar passar fraudes caras. No replay de 2.000 transações pelo caminho do serviço, a nota foi idêntica à da avaliação em lote. O serviço guarda um estado incremental por cartão e calcula os motivos só quando há alerta: 6,1 ms por transação em média num notebook (i7-6500U, CPU), contra 97 ms na primeira versão, que refazia as features sobre o histórico inteiro a cada chamada. Transações com alerta, que pagam o cálculo dos motivos, levam ~16 ms.
 
 

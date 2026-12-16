@@ -114,11 +114,26 @@ class HistoryStore:
             return [r[0] for r in self._conn.execute("SELECT DISTINCT card_id FROM transactions")]
 
     def insert_many(self, df: pd.DataFrame) -> None:
-        """Carga inicial de histórico (sem nota)."""
+        """Carga em lote (histórico inicial). Usa score/alert/fraud_confirmed se vierem no df."""
+        extra = [c for c in ("score", "alert", "fraud_confirmed") if c in df.columns]
+        cols = COLUMNS + extra
+        data = df[cols].astype(object).where(df[cols].notna(), None)
         with self._lock, self._conn:
             self._conn.executemany(
-                f"INSERT INTO transactions ({', '.join(COLUMNS)}) VALUES ({', '.join('?' * len(COLUMNS))})",
-                df[COLUMNS].itertuples(index=False, name=None))
+                f"INSERT INTO transactions ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                data.itertuples(index=False, name=None))
+
+    def transactions(self, since: str = None) -> pd.DataFrame:
+        """Transações (com nota, alerta e retorno), por cartão e em ordem de horário."""
+        where, params = ("WHERE timestamp >= ?", (since,)) if since else ("", ())
+        with self._lock:
+            return pd.read_sql_query(
+                f"SELECT {', '.join(COLUMNS)}, score, alert, fraud_confirmed FROM transactions "
+                f"{where} ORDER BY card_id, timestamp, seq", self._conn, params=params)
+
+    def last_timestamp(self):
+        with self._lock:
+            return self._conn.execute("SELECT MAX(timestamp) FROM transactions").fetchone()[0]
 
     def set_label(self, tx_id: str, is_fraud: bool) -> bool:
         with self._lock, self._conn:
