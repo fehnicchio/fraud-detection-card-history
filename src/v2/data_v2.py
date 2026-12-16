@@ -45,19 +45,27 @@ IEEE_REF = pd.Timestamp("2017-12-01")  # referência usual do TransactionDT (rel
 # ─────────────────────────────────────────────
 # Leitura das fontes
 # ─────────────────────────────────────────────
+SPARKOV_RAW_COLS = ["trans_date_trans_time", "cc_num", "merchant", "category", "amt",
+                    "lat", "long", "city_pop", "dob", "merch_lat", "merch_long", "is_fraud"]
+
+
 def load_sparkov(raw: Path = RAW) -> pd.DataFrame:
-    cols = ["trans_date_trans_time", "cc_num", "merchant", "category", "amt",
-            "lat", "long", "city_pop", "dob", "merch_lat", "merch_long", "is_fraud"]
-    parts = [pd.read_csv(raw / "fraud-train-test" / f, usecols=cols)
+    parts = [pd.read_csv(raw / "fraud-train-test" / f, usecols=SPARKOV_RAW_COLS)
              for f in ("fraudTrain.csv", "fraudTest.csv")]
-    df = pd.concat(parts, ignore_index=True)
+    return sparkov_frame(pd.concat(parts, ignore_index=True))
+
+
+def sparkov_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Colunas brutas do Sparkov → formato da v2. Usada no treino e no serviço (v3)."""
     # Relógio: usa a data escrita. A coluna unix_time do Sparkov está deslocada ~7 anos.
-    t = pd.to_datetime(df["trans_date_trans_time"], format="%Y-%m-%d %H:%M:%S")
+    raw_t = df["trans_date_trans_time"]
+    t = (raw_t if pd.api.types.is_datetime64_any_dtype(raw_t)
+         else pd.to_datetime(raw_t, format="%Y-%m-%d %H:%M:%S"))
     out = pd.DataFrame({
         "entity": df["cc_num"].astype(str),
         "time": t,
         "amount": df["amt"].astype(float),
-        "is_fraud": df["is_fraud"].astype(int),
+        "is_fraud": (df["is_fraud"] if "is_fraud" in df else pd.Series(0, index=df.index)).astype(int),
         "cat": df["category"].astype(str),
         "merchant": df["merchant"].astype(str),
         # extras do Sparkov (prefixo x_: numérica da transação; k_: categórica)
@@ -245,6 +253,21 @@ def add_history_features(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def encode_codes(df: pd.DataFrame, maps: dict) -> pd.DataFrame:
+    """Categorias → inteiros com os mapas do treino; valor nunca visto vira 0."""
+    df = df.copy()
+    for c, m in maps.items():
+        df[f"{c}_code"] = df[c].map(m).fillna(0).astype(int)
+    return df
+
+
+def features_for_entity(frame: pd.DataFrame, maps: dict) -> pd.DataFrame:
+    """Pipeline completo de features para um conjunto de transações (ex.: o histórico de um
+    cartão + a transação atual). É o mesmo caminho do build, sem split nem arquivos."""
+    df = sort_for_history(frame)
+    return encode_codes(add_history_features(add_tx_features(df)), maps)
+
+
 def sort_for_history(df: pd.DataFrame) -> pd.DataFrame:
     return df.sort_values(["entity", "time"], kind="stable").reset_index(drop=True)
 
@@ -298,11 +321,9 @@ def build(source: str, raw: Path = RAW, out: Path = OUT, max_entities: int = Non
     df = add_history_features(df)
 
     # códigos de categoria (o mapa é guardado para o serviço usar depois)
-    maps = {}
-    for c in ["cat"] + [c for c in df.columns if c.startswith("k_")]:
-        uniq = sorted(df[c].unique())
-        maps[c] = {v: i + 1 for i, v in enumerate(uniq)}      # 0 fica para "desconhecido"
-        df[f"{c}_code"] = df[c].map(maps[c]).astype(int)
+    maps = {c: {v: i + 1 for i, v in enumerate(sorted(df[c].unique()))}   # 0 = desconhecido
+            for c in ["cat"] + [c for c in df.columns if c.startswith("k_")]}
+    df = encode_codes(df, maps)
 
     df["split"], (t1, t2) = split_by_time(df)
     report = {}
