@@ -1,7 +1,11 @@
 """
-app.py — Microsserviço FastAPI do TFT Run 3 (detecção de fraude).
+app.py — API da v1 (LEGADA): TFT Run 3 com o histórico do CANAL.
 
-Coloque em src/service/app.py. A partir da RAIZ do projeto:
+Mantida para reproduzir a v1. A API principal do projeto é a v3 (src/v3/app_v3.py), com
+histórico por cartão, decisão por custo e motivos. A v1 mostrou que o histórico do canal
+funcionava sobretudo como detector de fonte; veja a seção "Evolução" do README.
+
+A partir da RAIZ do projeto:
 
     pip install fastapi uvicorn
     uvicorn app:app --app-dir src/service --port 8000
@@ -96,7 +100,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="TFT Fraud Service",
+    title="TFT Fraud Service (v1, legada — a API principal é a v3)",
     description="Detecção de fraude com Temporal Fusion Transformer (Run 3).",
     version="1.0.0",
     lifespan=lifespan,

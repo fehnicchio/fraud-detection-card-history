@@ -35,6 +35,61 @@ def test_rotulo_so_depois_do_atraso():
     assert lifecycle.matured(t, pd.Timestamp("2020-02-10"), 30).tolist() == [True, False, False]
 
 
+def test_portao_bootstrap():
+    rng = np.random.default_rng(1)
+    n = 5000
+    y = (rng.random(n) < 0.02).astype(int)
+    amount = rng.uniform(5, 500, n)
+    base = np.where(y == 1, rng.uniform(0.2, 0.9, n), rng.uniform(0, 0.02, n))
+    same = lifecycle.bootstrap_gate(y, base, base, amount, fp_cost=10, n_boot=300)
+    assert same["diferenca_custo"] == 0 and same["prob_desafiante_melhor"] == 0   # empate não promove
+    worse = np.where(y == 1, base * 0.05, base)                                    # perde quase todas
+    assert lifecycle.bootstrap_gate(y, worse, base, amount, 10, 300)["prob_desafiante_melhor"] > 0.99
+    assert lifecycle.bootstrap_gate(y, base, worse, amount, 10, 300)["prob_desafiante_melhor"] < 0.01
+
+
+class _Fixed:
+    """Modelo de mentira: a probabilidade é a primeira coluna de X."""
+    def __init__(self, info):
+        self.info = info
+
+    def prob(self, X):
+        return X[:, 0]
+
+
+def test_if_needed_sem_gatilho_nao_treina(project, monkeypatch, caplog):
+    import retrain_v3
+    import seed_store_v3
+
+    db = project / "results/v3/history.db"
+    seed_store_v3.main(["--db", str(db), "--until", "2030-01-01"])
+    calm = {"retreinar": False, "motivos": []}
+    monkeypatch.setattr(lifecycle, "check_triggers", lambda *a, **k: calm)
+    retrain_v3.main(["--db", str(db), "--fast", "--threads", "1", "--if-needed"] + WINDOWS)
+    assert not (project / "results/v3/sparkov/versions.json").exists()
+
+
+def test_gatilhos():
+    rng = np.random.default_rng(2)
+    n = 4000
+    t = pd.Series(pd.Timestamp("2020-01-01") + pd.to_timedelta(np.sort(rng.uniform(0, 120, n)), unit="D"))
+    y = (rng.random(n) < 0.03).astype(int)
+    amount = np.full(n, 100.0)
+    p = np.where(y == 1, 0.8, 0.001)
+    ref = lifecycle.reference_stats(p, y, amount, fp_cost=10)
+    now = pd.Timestamp("2020-05-01")
+    model = _Fixed({**ref, "data_until": "2020-04-01"})
+    calm = lifecycle.check_triggers(model, p[:, None], t, amount, y, now, fp_cost=10)
+    assert not calm["retreinar"], calm["motivos"]
+    # fraudes recentes ficam invisíveis: recall nos chargebacks maduros despenca
+    p2 = np.where((y == 1) & (t > pd.Timestamp("2020-02-15")).to_numpy(), 0.001, p)
+    hit = lifecycle.check_triggers(model, p2[:, None], t, amount, y, now, fp_cost=10)
+    assert any("recall" in r for r in hit["motivos"])
+    old = _Fixed({**ref, "data_until": "2019-12-01"})
+    assert any("dias" in r for r in lifecycle.check_triggers(old, p[:, None], t, amount, y, now,
+                                                           fp_cost=10)["motivos"])
+
+
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     import data_v2
@@ -48,17 +103,22 @@ def project(tmp_path, monkeypatch):
 
 
 @pytest.mark.slow
-def test_simulacao(project):
+@pytest.mark.parametrize("drift", [None, "2020-03-01"])
+def test_simulacao(project, drift):
     import simulate_v3
 
-    simulate_v3.main(["--fast", "--threads", "1", "--period-days", "60"] + WINDOWS)
-    out = json.loads((project / "results/v3/sparkov/simulation.json").read_text(encoding="utf-8"))
-    assert out["periodos"] and set(out["total"]) == {"fixo", "retreino"}
+    args = ["--fast", "--threads", "1", "--period-days", "60", "--max-age-days", "60"] + WINDOWS
+    simulate_v3.main(args + (["--drift-at", drift] if drift else []))
+    name = "simulation_drift.json" if drift else "simulation.json"
+    out = json.loads((project / "results/v3/sparkov" / name).read_text(encoding="utf-8"))
+    assert set(out["total"]) == {"fixo", "mensal", "gatilho"}
     first = out["periodos"][0]
-    assert first["fixo"] == first["retreino"]                     # mesmo modelo no 1º período
-    assert sum(p["n"] for p in out["periodos"]) > 0
-    for r in out["retreinos"]:
-        assert "motivo" in r or r["decisao"] in ("promovido", "mantém o campeão")
+    assert first["fixo"] == first["mensal"] == first["gatilho"]      # mesmo modelo no 1º período
+    for e in out["eventos"]:
+        if "retreino" in e and "motivo" not in e["retreino"]:
+            assert e["retreino"]["decisao"] in ("promovido", "mantém o campeão")
+        if e["estrategia"] == "gatilho" and "retreino" in e:
+            assert e["gatilhos"]["motivos"]                           # só treina se disparou
 
 
 @pytest.mark.slow
@@ -70,9 +130,14 @@ def test_retreino_pelo_banco_e_api(project, monkeypatch):
     db = project / "results/v3/history.db"
     seed_store_v3.main(["--db", str(db), "--until", "2030-01-01"])
     v_before = json.loads((project / "results/v3/sparkov/service_config.json").read_text(encoding="utf-8"))["version"]
+    retrain_v3.main(["--db", str(db), "--fast", "--threads", "1", "--dry-run"] + WINDOWS)
+    log = json.loads((project / "results/v3/sparkov/versions.json").read_text(encoding="utf-8"))
+    assert len(log) == 1 and not log[0]["promovida"]                   # --dry-run nunca promove
+    assert json.loads((project / "results/v3/sparkov/service_config.json").read_text(
+        encoding="utf-8"))["version"] == v_before
     retrain_v3.main(["--db", str(db), "--fast", "--threads", "1"] + WINDOWS)
 
-    log = json.loads((project / "results/v3/sparkov/versions.json").read_text(encoding="utf-8"))
+    log = json.loads((project / "results/v3/sparkov/versions.json").read_text(encoding="utf-8"))[1:]
     assert len(log) == 1 and log[0]["decisao"] in ("promovido", "mantém o campeão")
     version_dir = project / "results/v3/sparkov/versions" / log[0]["versao"]
     assert (version_dir / "model.json").exists()

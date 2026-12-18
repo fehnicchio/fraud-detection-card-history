@@ -13,8 +13,17 @@ Janelas de um retreino feito no instante `now` (todas só com transações já r
     es            os `es_days` seguintes: early stopping do XGBoost e calibração isotônica
     hold          os `hold_days` mais recentes já rotulados: comparação campeão × desafiante.
                   Nenhum dos dois modelos usou essa janela, então a comparação é justa.
-    O desafiante substitui o campeão só se tiver custo MENOR no hold (custo = valor das
-    fraudes aprovadas + custo de alerta falso × alertas falsos, como no train_v3.py).
+    Portão (v3.4): o desafiante só substitui o campeão se tiver custo menor no hold com
+    confiança ≥ `confidence` (padrão 90%), medida por bootstrap pareado das transações do hold.
+    Custo = valor das fraudes aprovadas + custo de alerta falso × alertas falsos. Ganhar por
+    uma ou duas fraudes numa janela curta não basta (na v3.3 bastava, e o portão decidia no ruído).
+
+Gatilhos (v3.4): `check_triggers` diz SE vale retreinar agora, sem rótulos novos:
+    - PSI das notas recentes contra a referência do modelo > 0,1;
+    - taxa de alerta recente fora de [0,67×, 1,5×] a da referência;
+    - recall nos chargebacks que acabaram de amadurecer caiu mais de 0,10 em relação à
+      referência (exige ao menos 20 fraudes rotuladas na janela);
+    - o modelo tem mais de 90 dias desde o último dado que viu.
 """
 
 import json
@@ -58,7 +67,10 @@ class Model:
         booster = xgb.Booster()
         booster.load_model(str(folder / common.MODEL_FILE))
         return cls(booster, cfg["best_iteration"], cfg["calibration"]["x"], cfg["calibration"]["y"],
-                   info={"version": cfg.get("version"), "data_until": cfg.get("data_until")})
+                   info={"version": cfg.get("version"), "data_until": cfg.get("data_until"),
+                         "reference": cfg.get("reference"),
+                         "reference_alert_rate": cfg.get("reference_alert_rate"),
+                         "reference_recall": cfg.get("reference_recall")})
 
     def save(self, folder: Path, columns: list, maps: dict, fp_cost: float, extra: dict = None) -> dict:
         folder = Path(folder)
@@ -139,13 +151,96 @@ def evaluate(y, prob, amount, fp_cost) -> dict:
     return out
 
 
+def tx_costs(y, prob, amount, fp_cost) -> np.ndarray:
+    """Custo de cada transação sob a decisão por custo (fraude aprovada ou alerta falso)."""
+    alert = common.decide(prob, amount, fp_cost)
+    y = np.asarray(y)
+    return np.where((y == 1) & ~alert, amount, 0.0) + np.where((y == 0) & alert, fp_cost, 0.0)
+
+
+def bootstrap_gate(y, p_champion, p_challenger, amount, fp_cost, n_boot: int = 1000,
+                   seed: int = 0) -> dict:
+    """
+    Bootstrap PAREADO: reamostra as transações do hold (as mesmas para os dois modelos) e mede
+    a diferença de custo desafiante − campeão. Devolve a probabilidade de o desafiante ser
+    mais barato e o intervalo de 90% da diferença.
+    """
+    diff = tx_costs(y, p_challenger, amount, fp_cost) - tx_costs(y, p_champion, amount, fp_cost)
+    rng = np.random.default_rng(seed)
+    n, sums = len(diff), []
+    for _ in range(0, n_boot, 100):                       # em blocos, para caber na memória
+        idx = rng.integers(0, n, size=(min(100, n_boot - len(sums)), n))
+        sums.extend(diff[idx].sum(axis=1).tolist())
+    sums = np.asarray(sums)
+    return {"diferenca_custo": round(float(diff.sum()), 2),
+            "ic90_diferenca": [round(float(np.percentile(sums, 5)), 2),
+                               round(float(np.percentile(sums, 95)), 2)],
+            "prob_desafiante_melhor": round(float((sums < 0).mean()), 4)}
+
+
+def reference_stats(prob, y, amount, fp_cost) -> dict:
+    """Referências gravadas com o modelo (janela de calibração) para os gatilhos."""
+    alert = common.decide(prob, amount, fp_cost)
+    fraud = np.asarray(y) == 1
+    return {"reference": reference_bins(prob),
+            "reference_alert_rate": float(alert.mean()),
+            "reference_recall": float(alert[fraud].mean()) if fraud.any() else None}
+
+
+def check_triggers(model: "Model", X, times, amount, y_known, now, *, fp_cost: float,
+                   delay_days: float = 30, window_days: float = 30, psi_max: float = 0.1,
+                   alert_ratio=(0.67, 1.5), recall_drop: float = 0.10, min_frauds: int = 20,
+                   max_age_days: float = 90) -> dict:
+    """
+    Vale retreinar agora? Usa só o que já se sabe em `now`:
+      janela recente  [now − window, now)                 notas e alertas (sem rótulo)
+      janela madura   [now − atraso − window, now − atraso) recall nos chargebacks recebidos
+    """
+    t = pd.to_datetime(pd.Series(times)).reset_index(drop=True)
+    recent = ((t >= now - window_days * DAY) & (t < now)).to_numpy()
+    mature = ((t >= now - (delay_days + window_days) * DAY) & (t < now - delay_days * DAY)).to_numpy()
+    out, reasons = {}, []
+    info = model.info
+    if recent.any():
+        p = model.prob(X[recent])
+        rate = float(common.decide(p, amount[recent], fp_cost).mean())
+        out["taxa_de_alerta"] = round(rate, 5)
+        if info.get("reference"):
+            out["psi"] = round(psi(info["reference"], p), 4)
+            if out["psi"] > psi_max:
+                reasons.append(f"PSI {out['psi']:.3f} > {psi_max}")
+        ref_rate = info.get("reference_alert_rate")
+        if ref_rate:
+            ratio = rate / ref_rate
+            out["taxa_de_alerta_vs_referencia"] = round(ratio, 3)
+            if not alert_ratio[0] <= ratio <= alert_ratio[1]:
+                reasons.append(f"taxa de alerta {ratio:.2f}× a de referência")
+    fraud = mature & (np.asarray(y_known) == 1)
+    out["fraudes_maduras_na_janela"] = int(fraud.sum())
+    ref_recall = info.get("reference_recall")
+    if fraud.sum() >= min_frauds:
+        recall = float(common.decide(model.prob(X[fraud]), amount[fraud], fp_cost).mean())
+        out["recall_maduro"] = round(recall, 4)
+        if ref_recall is not None and recall < ref_recall - recall_drop:
+            reasons.append(f"recall nos chargebacks {recall:.2f} (referência {ref_recall:.2f})")
+    if info.get("data_until"):
+        age = (now - pd.Timestamp(info["data_until"])) / DAY
+        out["idade_dias"] = round(float(age), 1)
+        if age > max_age_days:
+            reasons.append(f"modelo com {age:.0f} dias")
+    out["motivos"] = reasons
+    out["retreinar"] = bool(reasons)
+    return out
+
+
 # ─────────────────────────────────────────────
 # Retreino com portão campeão × desafiante
 # ─────────────────────────────────────────────
 def retrain(feats: pd.DataFrame, columns: list, y: np.ndarray, now: pd.Timestamp, *,
             champion: Model = None, fp_cost: float, delay_days: float = 30, es_days: float = 15,
             hold_days: float = 15, seed: int = 42, threads=None, learning_rate: float = 0.05,
-            max_trees: int = 1000) -> dict:
+            max_trees: int = 1000, gate: str = "bootstrap", confidence: float = 0.9,
+            n_boot: int = 1000) -> dict:
     """
     feats: features de todas as transações (colunas `columns`, `time`, `amount`)
     y:     rótulo conhecido em `now` (só é lido onde a transação já amadureceu)
@@ -177,7 +272,8 @@ def retrain(feats: pd.DataFrame, columns: list, y: np.ndarray, now: pd.Timestamp
     h = win["hold"]
     p_ch = challenger.prob(X[h])
     report["desafiante_hold"] = evaluate(y[h], p_ch, amount[h], fp_cost)
-    challenger.info["reference"] = reference_bins(challenger.prob(X[win["es"]]))
+    es = win["es"]
+    challenger.info.update(reference_stats(challenger.prob(X[es]), y[es], amount[es], fp_cost))
     challenger.info["data_until"] = str(cut_hold)          # último dado que o desafiante viu
     seen = (champion.info.get("data_until") if champion is not None else None)
     if seen and pd.Timestamp(seen) > cut_hold:
@@ -188,8 +284,14 @@ def retrain(feats: pd.DataFrame, columns: list, y: np.ndarray, now: pd.Timestamp
         promote = True
         report["decisao"] = "primeiro modelo"
     else:
-        report["campeao_hold"] = evaluate(y[h], champion.prob(X[h]), amount[h], fp_cost)
-        promote = report["desafiante_hold"]["custo_total"] < report["campeao_hold"]["custo_total"]
+        p_ca = champion.prob(X[h])
+        report["campeao_hold"] = evaluate(y[h], p_ca, amount[h], fp_cost)
+        if gate == "simples":           # v3.3: qualquer custo menor no hold
+            promote = report["desafiante_hold"]["custo_total"] < report["campeao_hold"]["custo_total"]
+        else:
+            report["bootstrap"] = bootstrap_gate(y[h], p_ca, p_ch, amount[h], fp_cost, n_boot, seed)
+            promote = report["bootstrap"]["prob_desafiante_melhor"] >= confidence
+        report["portao"] = gate if gate == "simples" else f"bootstrap ≥ {confidence:.0%}"
         report["decisao"] = "promovido" if promote else "mantém o campeão"
     return {"challenger": challenger, "promote": promote, "report": report}
 
@@ -216,6 +318,8 @@ def publish(model: Model, artifacts: Path, columns: list, maps: dict, fp_cost: f
     model.info["version"] = version
     cfg = model.save(folder, columns, maps, fp_cost, extra={
         "reference": model.info.get("reference"),
+        "reference_alert_rate": model.info.get("reference_alert_rate"),
+        "reference_recall": model.info.get("reference_recall"),
         "trained_until": report["janelas"]["treino_ate"],
         "data_until": model.info.get("data_until"),
         "retrain_report": report,

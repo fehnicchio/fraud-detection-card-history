@@ -216,6 +216,8 @@ def monitor(days: float = Query(7, gt=0, description="janela, em dias, até a tr
         "transacoes": int(len(tx)),
         "pontuadas": int(len(scored)),
         "taxa_de_alerta": round(float(alerted[tx["score"].notna()].mean()), 5) if len(scored) else None,
+        "taxa_de_alerta_referencia": (round(cfg["reference_alert_rate"], 5)
+                                      if cfg.get("reference_alert_rate") is not None else None),
         "probabilidade_media": round(float(prob.mean()), 6) if len(prob) else None,
         "psi": None if value is None else round(value, 4),
         "deriva": status,

@@ -4,9 +4,11 @@ retrain_v3.py — Retreino a partir do banco do serviço, com portão campeão �
   1. lê todas as transações do SQLite do serviço e calcula as features com o pipeline do treino;
   2. rótulo: fraude se houve chargeback (POST /v3/transactions/{tx_id}/label); legítima se a
      transação tem mais de --delay-days e não foi contestada; mais nova que isso não entra;
-  3. treina o desafiante e compara com o modelo atual (campeão) numa janela recente que nenhum
-     dos dois viu, pelo custo (lifecycle.py);
-  4. grava a versão em results/v3/sparkov/versions/<versão>/ e, se o desafiante ganhou,
+  3. com --if-needed, antes verifica os gatilhos (PSI, taxa de alerta, recall nos chargebacks
+     maduros, idade) e só segue se algum disparar;
+  4. treina o desafiante e compara com o modelo atual (campeão) numa janela recente que nenhum
+     dos dois viu: só promove com ≥ 90% de chance de custo menor (bootstrap; lifecycle.py);
+  5. grava a versão em results/v3/sparkov/versions/<versão>/ e, se o desafiante ganhou,
      promove: copia para results/v3/sparkov/. A API passa a usá-lo depois de
      POST /v3/admin/reload (ou de reiniciar).
 
@@ -16,6 +18,7 @@ retrain_v3.py — Retreino a partir do banco do serviço, com portão campeão �
 Uso (a partir da RAIZ):
     python src/v3/retrain_v3.py
     python src/v3/retrain_v3.py --dry-run          # treina e compara, sem promover
+    python src/v3/retrain_v3.py --if-needed        # só treina se algum gatilho disparar (agendável)
 """
 
 import argparse
@@ -61,6 +64,11 @@ def main(argv=None):
     ap.add_argument("--fp-cost", type=float, default=None, help="padrão: o do modelo atual")
     ap.add_argument("--fast", action="store_true", help="learning rate 0.1 e no máx. 400 árvores")
     ap.add_argument("--dry-run", action="store_true", help="não promove, só compara")
+    ap.add_argument("--if-needed", action="store_true", help="só retreina se algum gatilho disparar")
+    ap.add_argument("--window-days", type=float, default=30, help="janela dos gatilhos")
+    ap.add_argument("--max-age-days", type=float, default=90)
+    ap.add_argument("--gate", choices=["bootstrap", "simples"], default="bootstrap")
+    ap.add_argument("--confidence", type=float, default=0.9)
     ap.add_argument("--threads", type=int, default=None)
     ap.add_argument("--seed", type=int, default=42)
     a = ap.parse_args(argv)
@@ -79,9 +87,20 @@ def main(argv=None):
     logger.info(f"  {len(feats):,} transações | agora = {now:%Y-%m-%d %H:%M} | "
                 f"{int(lifecycle.matured(feats['time'], now, a.delay_days).sum()):,} já rotuladas")
 
+    X = feats[cols].to_numpy(dtype=np.float32)
+    trig = lifecycle.check_triggers(champion, X, feats["time"], feats["amount"].to_numpy(), y, now,
+                                    fp_cost=fp_cost, delay_days=a.delay_days,
+                                    window_days=a.window_days, max_age_days=a.max_age_days)
+    logger.info(f"  Gatilhos: {'; '.join(trig['motivos']) or 'nenhum disparou'} "
+                f"(PSI {trig.get('psi')}, alerta {trig.get('taxa_de_alerta_vs_referencia')}× a referência, "
+                f"recall maduro {trig.get('recall_maduro')}, idade {trig.get('idade_dias')} dias)")
+    if a.if_needed and not trig["retreinar"]:
+        logger.info("✅ Nada a fazer (--if-needed).")
+        return
+    del X
     res = lifecycle.retrain(feats, cols, y, now, champion=champion, fp_cost=fp_cost,
                             delay_days=a.delay_days, es_days=a.es_days, hold_days=a.hold_days,
-                            seed=a.seed, threads=a.threads,
+                            seed=a.seed, threads=a.threads, gate=a.gate, confidence=a.confidence,
                             **({"learning_rate": 0.1, "max_trees": 400} if a.fast else {}))
     rep = res["report"]
     if res["challenger"] is None:
@@ -94,6 +113,11 @@ def main(argv=None):
     for name, m in (("campeão", ca), ("desafiante", ch)):
         logger.info(f"  {name:<14}{m['custo_total']:>10,.0f}{m['pr_auc'] or 0:>9.4f}{m['alertas']:>9,}"
                     f"{m['fraudes_pegas']:>8} de {m['fraudes_total']}")
+    if rep.get("bootstrap"):
+        b = rep["bootstrap"]
+        logger.info(f"  Diferença de custo (desafiante − campeão): {b['diferenca_custo']:+,.0f} | "
+                    f"IC 90% [{b['ic90_diferenca'][0]:+,.0f}, {b['ic90_diferenca'][1]:+,.0f}] | "
+                    f"chance de o desafiante ser melhor: {b['prob_desafiante_melhor']:.0%}")
     if rep.get("aviso"):
         logger.warning(f"  Atenção: {rep['aviso']}. Para uma comparação justa, rode o retreino com "
                        f"o banco avançado pelo menos --delay-days + --hold-days além desse ponto.")
@@ -102,7 +126,9 @@ def main(argv=None):
     if promote:
         logger.info(f"✅ Versão {out['version']} promovida. Recarregue a API: POST /v3/admin/reload")
     else:
-        why = "--dry-run" if a.dry_run else "o campeão teve custo menor ou igual"
+        why = ("--dry-run" if a.dry_run else
+               f"o desafiante não ganhou com confiança ≥ {a.confidence:.0%}" if a.gate == "bootstrap"
+               else "o campeão teve custo menor ou igual")
         logger.info(f"Versão {out['version']} gravada em versions/, sem promover ({why}).")
 
 

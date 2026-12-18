@@ -104,8 +104,8 @@ def main(argv=None):
         "best_iteration": int(model.best_iteration),
         "trained_until": meta["cut_val"],
         "data_until": meta["cut_test"],      # a validação (early stopping e calibração) vai até aqui
-        # distribuição das notas na validação: referência do monitoramento de deriva (PSI)
-        "reference": lifecycle.reference_bins(prob["val"]),
+        # referências da validação para os gatilhos de retreino (PSI, taxa de alerta, recall)
+        **lifecycle.reference_stats(prob["val"], y[rows["val"]], amount[rows["val"]], a.fp_cost),
     }
     (a.out / common.CONFIG_FILE).write_text(json.dumps(config, indent=2, ensure_ascii=False),
                                             encoding="utf-8")

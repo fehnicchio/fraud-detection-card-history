@@ -98,3 +98,17 @@ def test_api_v3(v3_project, monkeypatch):
         assert c.post("/v3/transactions/t1/label", json={"is_fraud": True}).status_code == 200
         assert c.post("/v3/transactions/nao-existe/label", json={"is_fraud": True}).status_code == 404
         assert c.post("/v3/transactions", json={**tx, "tx_id": "t3", "amount": -1}).status_code == 422
+
+
+@pytest.mark.slow
+def test_demo_v3(v3_project, monkeypatch):
+    import demo_v3
+
+    monkeypatch.delenv("FRAUD_V3_DB", raising=False)
+    results = demo_v3.main([])
+    assert len(results) == len(demo_v3.NORMAL) + len(demo_v3.BURST)
+    for _, r in results:
+        assert r["caminho"] == "incremental"
+        assert r["alerta"] == (r["probabilidade_fraude"] >= r["limiar_para_este_valor"])
+        assert bool(r["motivos"]) == r["alerta"]                  # motivos só nos alertas
+    assert [r["transacoes_anteriores"] for _, r in results] == list(range(len(results)))
